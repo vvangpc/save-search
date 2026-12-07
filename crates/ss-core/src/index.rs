@@ -376,11 +376,73 @@ fn stem_of(name: &[u8], is_dir: bool) -> &[u8] {
     }
 }
 
-impl ScoreKey {
-    /// 不需要沿父链或分配内存就能得到的字段。
+/// 打包 4 个低开销排序布尔位：高位到低位依次为 not_exact / not_stem_exact / not_prefix / not_dir。
+#[inline]
+fn pack_cheap(not_exact: bool, not_stem_exact: bool, not_prefix: bool, not_dir: bool) -> u8 {
+    ((not_exact as u8) << 3)
+        | ((not_stem_exact as u8) << 2)
+        | ((not_prefix as u8) << 1)
+        | (not_dir as u8)
+}
+
+/// 扫描热路径的零堆分配最大堆条目：不分配小写名，比较时流式折叠 `Index::name_bytes`。
+#[derive(Clone, Copy)]
+struct HeapHit<'a> {
+    cheap: u8,
+    depth: u16,
+    id: u32,
+    index: &'a Index,
+}
+
+impl PartialEq for HeapHit<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && std::ptr::eq(self.index, other.index)
+    }
+}
+impl Eq for HeapHit<'_> {}
+
+impl Ord for HeapHit<'_> {
     #[inline]
-    fn cheap(&self) -> (bool, bool, bool, bool) {
-        (self.not_exact, self.not_stem_exact, self.not_prefix, self.not_dir)
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cheap
+            .cmp(&other.cheap)
+            .then_with(|| self.depth.cmp(&other.depth))
+            .then_with(|| {
+                cmp_name_lower_pair(
+                    self.index.name_bytes(self.id),
+                    other.index.name_bytes(other.id),
+                )
+            })
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for HeapHit<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// 流式比较两个原始名字的小写顺序，完全不分配内存。
+#[inline]
+fn cmp_name_lower_pair(a: &[u8], b: &[u8]) -> Ordering {
+    a.iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(b.iter().map(u8::to_ascii_lowercase))
+}
+
+impl ScoreKey {
+    #[inline]
+    fn from_hit(hit: &HeapHit<'_>) -> Self {
+        ScoreKey {
+            not_exact: (hit.cheap & 0b1000) != 0,
+            not_stem_exact: (hit.cheap & 0b0100) != 0,
+            not_prefix: (hit.cheap & 0b0010) != 0,
+            not_dir: (hit.cheap & 0b0001) != 0,
+            depth: hit.depth,
+            name_lower: hit.index.name_bytes(hit.id).to_ascii_lowercase(),
+        }
     }
 }
 
@@ -419,18 +481,8 @@ fn starts_with_ci(name: &[u8], lower: &[u8]) -> bool {
     name.len() >= lower.len() && name[..lower.len()].eq_ignore_ascii_case(lower)
 }
 
-/// 按小写形式比较 `name` 和已小写的 `lower`，不分配内存。
-#[inline]
-fn cmp_name_lower(name: &[u8], lower: &[u8]) -> Ordering {
-    name.iter()
-        .map(|b| b.to_ascii_lowercase())
-        .cmp(lower.iter().copied())
-}
-
-/// 节点数达到此值才分线程扫描（小索引单线程更快：省线程创建开销）。
-const PAR_MIN_NODES: usize = 200_000;
-/// 扫描线程数上限（内存带宽受限，再多无益）。
-const PAR_MAX_THREADS: usize = 8;
+/// 节点数达到此值才分片并行扫描（小索引单线程更快：省唤醒与同步开销）。
+pub(crate) const PAR_MIN_NODES: usize = 200_000;
 
 /// 增量构建器：枚举 MFT 时逐条 `push`，最后 `finish` 得到 `Index`。
 pub struct IndexBuilder {
@@ -530,6 +582,7 @@ impl IndexBuilder {
             usn_journal_id: 0,
             next_usn: 0,
             tombstones: 0,
+            dir_generation: 0,
         };
         // 释放 Vec 倍增留下的冗余容量（最坏接近 2 倍），索引常驻内存以实际大小为准
         idx.shrink_to_fit();
@@ -580,6 +633,8 @@ pub struct Index {
     /// 墓碑数：被 USN Delete 置 IS_DELETED 但仍占据 SoA 数组的节点数。
     /// 不落盘（persist 加载时按 flags 重算）。只增不减，全量重建后归零。
     pub(crate) tombstones: u32,
+    /// 本盘目录结构变更代数（仅目录增删/改名/移动时递增，供排除目录缓存精准失效）。
+    pub(crate) dir_generation: u64,
 }
 
 impl Index {
@@ -635,6 +690,10 @@ impl Index {
     pub fn next_usn(&self) -> i64 {
         self.next_usn
     }
+    /// 本盘目录结构版本号：只有目录节点发生实质变动时才递增。
+    pub fn dir_generation(&self) -> u64 {
+        self.dir_generation
+    }
     pub fn set_usn_state(&mut self, volume_serial: u64, usn_journal_id: u64, next_usn: i64) {
         self.volume_serial = volume_serial;
         self.usn_journal_id = usn_journal_id;
@@ -663,6 +722,7 @@ impl Index {
     }
 
     /// 把完整路径的 UTF-8 字节写进 `buf`（复用其容量），用于路径匹配。
+    /// 常见深度（≤ 256）走栈缓冲零分配，超深目录回退到堆 Vec 防止截断。
     fn write_path(&self, id: u32, buf: &mut Vec<u8>) {
         let mut stack = [ROOT_ID; 256];
         let mut depth = 0usize;
@@ -674,6 +734,23 @@ impl Index {
         }
         buf.clear();
         buf.extend_from_slice(&[self.drive_letter, b':', b'\\']);
+        if cur != u32::MAX && cur != ROOT_ID {
+            let mut deep = Vec::with_capacity(depth + 64);
+            deep.extend_from_slice(&stack);
+            let mut guard = depth;
+            while cur != u32::MAX && cur != ROOT_ID && guard < 4096 {
+                deep.push(cur);
+                cur = self.parent[cur as usize];
+                guard += 1;
+            }
+            for (i, &node) in deep.iter().rev().enumerate() {
+                if i > 0 {
+                    buf.push(b'\\');
+                }
+                buf.extend_from_slice(self.name_bytes(node));
+            }
+            return;
+        }
         for (i, &node) in stack[..depth].iter().rev().enumerate() {
             if i > 0 {
                 buf.push(b'\\');
@@ -704,17 +781,38 @@ impl Index {
         s
     }
 
-    /// `id` 仍是一个未删除的目录，且其完整路径等于 `path`（大小写不敏感、忽略尾部 `\`）。
-    /// 供调用方校验缓存的「路径→id」解析结果是否仍有效（目录被删 / 改名 / 重建即失效）。
+    /// `id` 仍是一个未删除的目录，且其完整路径等于 `path`（大小写不敏感、忽略尾部 `\`/`/`、兼容正反斜杠）。
+    /// 支持盘根目录 `ROOT_ID`（如 `C:\`）。
     pub(crate) fn is_live_dir_at(&self, id: u32, path: &str) -> bool {
-        (id as usize) < self.len()
-            && id != ROOT_ID
-            && self.is_dir(id)
-            && !self.is_deleted(id)
-            && self
-                .path(id)
-                .trim_end_matches('\\')
-                .eq_ignore_ascii_case(path.trim_end_matches('\\'))
+        let Some(norm) = self.normalize_drive_path(path) else {
+            return false;
+        };
+        if id == ROOT_ID {
+            return norm.is_empty();
+        }
+        if (id as usize) >= self.len() || !self.is_dir(id) || self.is_deleted(id) {
+            return false;
+        }
+        let actual = self.path(id);
+        let actual_rest = actual.get(2..).unwrap_or("").trim_matches(['\\', '/']);
+        actual_rest.len() == norm.len()
+            && actual_rest.bytes().zip(norm.bytes()).all(|(a, b)| {
+                let nb = if b == b'/' { b'\\' } else { b };
+                a.eq_ignore_ascii_case(&nb)
+            })
+    }
+
+    /// 校验 `path` 是否以本盘符 `X:`（后接结尾或分隔符）开头，返回盘符后的相对路径片段。
+    fn normalize_drive_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let b = path.as_bytes();
+        if b.len() < 2 || b[1] != b':' || !b[0].eq_ignore_ascii_case(&self.drive_letter) {
+            return None;
+        }
+        let rest = &path[2..];
+        if !rest.is_empty() && !rest.starts_with('\\') && !rest.starts_with('/') {
+            return None;
+        }
+        Some(rest.trim_matches(['\\', '/']))
     }
 
     /// 沿父链数层级（不构建路径字符串）。带 4096 步护栏防环。
@@ -731,8 +829,8 @@ impl Index {
     }
 
     /// 在 id 区间 `[lo, hi)` 内做全量扫描：统计全部命中数，只保留最好的 `limit` 条。
-    /// 比堆顶差的命中不计算深度、不分配小写名，所以泛查询的开销主要在名字匹配上。
-    fn collect_range(&self, lo: u32, hi: u32, spec: &ScanSpec) -> Scan {
+    /// 堆内使用零分配 `HeapHit`，整个扫描过程不分配小写名；仅在扫描结束时为最多 `limit` 条构建 `ScoreKey`。
+    pub(crate) fn collect_range(&self, lo: u32, hi: u32, spec: &ScanSpec) -> Scan {
         let ScanSpec {
             query,
             category,
@@ -742,7 +840,7 @@ impl Index {
             excluded,
             hide_system,
         } = *spec;
-        let mut heap: BinaryHeap<(ScoreKey, u32)> = BinaryHeap::new();
+        let mut heap: BinaryHeap<HeapHit<'_>> = BinaryHeap::new();
         let mut total_hits = 0usize;
         let mut category_counts = CategoryCounts::default();
         let mut cancelled = false;
@@ -804,17 +902,17 @@ impl Index {
                 !(single_plain && stem_of(nb, is_dir).eq_ignore_ascii_case(&terms[0].lower));
             let not_prefix = first.is_none_or(|t| t.has_wild || !starts_with_ci(nb, &t.lower));
             let not_dir = !is_dir;
-            let cheap = (not_exact, not_stem_exact, not_prefix, not_dir);
+            let cheap = pack_cheap(not_exact, not_stem_exact, not_prefix, not_dir);
 
             let mut known_depth = None;
             if heap.len() == limit {
-                let (top, _) = heap.peek().expect("limit > 0 时满堆非空");
-                let order = cheap.cmp(&top.cheap()).then_with(|| {
+                let top = heap.peek().expect("limit > 0 时满堆非空");
+                let order = cheap.cmp(&top.cheap).then_with(|| {
                     let depth = self.depth_of(id);
                     known_depth = Some(depth);
                     depth
                         .cmp(&top.depth)
-                        .then_with(|| cmp_name_lower(nb, &top.name_lower))
+                        .then_with(|| cmp_name_lower_pair(nb, self.name_bytes(top.id)))
                 });
                 // 名字也相同时后扫描到的 id 更大，同样排在堆顶之后。
                 if order != Ordering::Less {
@@ -823,34 +921,31 @@ impl Index {
                 heap.pop();
             }
             let depth = known_depth.unwrap_or_else(|| self.depth_of(id));
-            let key = ScoreKey {
-                not_exact,
-                not_stem_exact,
-                not_prefix,
-                not_dir,
+            heap.push(HeapHit {
+                cheap,
                 depth,
-                name_lower: nb.to_ascii_lowercase(),
-            };
-            heap.push((key, id));
+                id,
+                index: self,
+            });
         }
+        let hits = heap
+            .into_vec()
+            .into_iter()
+            .map(|h| (ScoreKey::from_hit(&h), h.id))
+            .collect();
         Scan {
-            hits: heap.into_vec(),
+            hits,
             total_hits,
             category_counts,
             cancelled,
         }
     }
 
-    /// 全量扫描。大索引按 id 区间切成多段并行（作用域线程，每次搜索建/收线程约几十微秒，
-    /// 远小于扫描本身），每段独立保留前 `limit` 条。全局前 `limit` 条一定在各段前
-    /// `limit` 条的并集里。查询须非空（由调用方保证）。
+    /// 全量扫描：大索引经由常驻线程池分段并行扫描，省去每次搜索新建/销毁 OS 线程的开销。
     fn collect_scored(&self, spec: &ScanSpec) -> Scan {
         let n = self.names_len.len();
         let threads = if n >= PAR_MIN_NODES {
-            std::thread::available_parallelism()
-                .map(|x| x.get())
-                .unwrap_or(1)
-                .min(PAR_MAX_THREADS)
+            crate::pool::parallelism()
         } else {
             1
         };
@@ -858,24 +953,24 @@ impl Index {
             return self.collect_range(1, n as u32, spec);
         }
         let chunk = n.div_ceil(threads);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (0..threads)
-                .map(|t| {
-                    let lo = (t * chunk).max(1).min(n) as u32;
-                    let hi = ((t + 1) * chunk).min(n) as u32;
-                    s.spawn(move || self.collect_range(lo, hi, spec))
-                })
-                .collect();
-            let mut out = Scan::default();
-            for h in handles {
-                let part = h.join().unwrap_or_default();
+        let parts: Vec<std::sync::Mutex<Option<Scan>>> =
+            (0..threads).map(|_| std::sync::Mutex::new(None)).collect();
+        crate::pool::parallel_for(threads, |t| {
+            let lo = (t * chunk).max(1).min(n) as u32;
+            let hi = ((t + 1) * chunk).min(n) as u32;
+            let part = self.collect_range(lo, hi, spec);
+            *parts[t].lock().unwrap_or_else(|p| p.into_inner()) = Some(part);
+        });
+        let mut out = Scan::default();
+        for slot in parts {
+            if let Some(part) = slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
                 out.hits.extend(part.hits);
                 out.total_hits += part.total_hits;
                 out.category_counts.merge(&part.category_counts);
                 out.cancelled |= part.cancelled;
             }
-            out
-        })
+        }
+        out
     }
 
     /// 由 id 还原一条搜索结果（建 name/path 字符串，计算命中区间）。
@@ -971,15 +1066,12 @@ impl Index {
         })
     }
 
-    /// 把完整路径（如 `D:\AI\pr-re`）解析为该盘索引内的目录节点 id。
-    /// O(节点数 × 路径深度) 的线性扫描；调用方（Catalog）缓存结果并用
-    /// [`is_live_dir_at`](Self::is_live_dir_at) 校验，避免每次击键重解析。
+    /// 把完整路径（如 `D:\AI\pr-re` 或盘根 `D:\`）解析为该盘索引内的目录节点 id。
+    /// 严格校验盘符前缀 `X:`，非法格式或盘符不匹配返回 `None`。
     pub fn find_dir_by_path(&self, path: &str) -> Option<u32> {
-        let p = path.trim_end_matches('\\');
-        let mut parts = p.split('\\');
-        let _drive = parts.next()?; // 跳过盘符 "D:"
+        let rest = self.normalize_drive_path(path)?;
         let mut cur = ROOT_ID;
-        for comp in parts {
+        for comp in rest.split(['\\', '/']) {
             if comp.is_empty() {
                 continue;
             }
@@ -1065,8 +1157,12 @@ impl Index {
                 if let Some(&id) = self.rec_to_id.get(rec) {
                     // 序列号不符 = 该槽已被更新的文件占用，此 Delete 属于旧文件（已处理过）
                     if id != NO_ID && self.seq[id as usize] == frn_seq(*frn) {
+                        let was_dir = self.is_dir(id);
                         self.tombstone(id);
                         self.rec_to_id[rec] = NO_ID;
+                        if was_dir {
+                            self.dir_generation += 1;
+                        }
                         return true;
                     }
                 }
@@ -1098,15 +1194,21 @@ impl Index {
                         {
                             return false;
                         }
+                        let touches_dir = (self.flags[i] | flags) & IS_DIR != 0;
                         self.set_name(id, name);
                         self.parent[i] = parent_id;
                         self.flags[i] = flags;
+                        if touches_dir {
+                            self.dir_generation += 1;
+                        }
                         true
                     }
                     other => {
                         // 记录号被新文件复用（序列号不同）= 旧文件的 Delete 事件丢失：
                         // 先给旧节点立墓碑，再建新节点占槽（比 HashMap 版更能自愈）
+                        let mut touches_dir = flags & IS_DIR != 0;
                         if let Some(old) = other {
+                            touches_dir |= self.is_dir(old);
                             self.tombstone(old);
                         }
                         let id = self.push_node(name, parent_id, flags, seq);
@@ -1116,6 +1218,9 @@ impl Index {
                             self.rec_to_id.resize(rec + 1, NO_ID);
                         }
                         self.rec_to_id[rec] = id;
+                        if touches_dir {
+                            self.dir_generation += 1;
+                        }
                         true
                     }
                 }
@@ -1653,6 +1758,46 @@ mod tests {
             par.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
             single.iter().map(|(_, id)| *id).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn find_dir_handles_drive_root_and_rejects_invalid_paths() {
+        let mut b = IndexBuilder::new(b'C');
+        b.push(100, 5, FILE_ATTRIBUTE_DIRECTORY, "Users");
+        let mut idx = b.finish();
+
+        // 盘根路径解析为 ROOT_ID，且缓存校验必须通过
+        assert_eq!(idx.find_dir_by_path("C:\\"), Some(ROOT_ID));
+        assert_eq!(idx.find_dir_by_path("c:"), Some(ROOT_ID));
+        assert!(idx.is_live_dir_at(ROOT_ID, "C:\\"));
+        assert!(idx.is_live_dir_at(ROOT_ID, "c:"));
+        assert!(!idx.is_live_dir_at(ROOT_ID, "C:\\Users"));
+
+        // 合法子目录支持正反斜杠
+        assert_eq!(idx.find_dir_by_path("c:/Users/"), Some(1));
+        assert!(idx.is_live_dir_at(1, "C:/Users/"));
+
+        // 缺冒号、盘符不符或畸形前缀一律拒绝
+        assert_eq!(idx.find_dir_by_path("C"), None);
+        assert_eq!(idx.find_dir_by_path("CUsers"), None);
+        assert_eq!(idx.find_dir_by_path("D:\\Users"), None);
+        assert!(!idx.is_live_dir_at(ROOT_ID, "C"));
+
+        // dir_generation 只在目录节点实质变化时递增，普通文件增删不递增
+        let g0 = idx.dir_generation();
+        assert!(idx.apply(&Change::Upsert { frn: 200, parent_frn: 100, attrs: 0, name: "a.txt".into() }));
+        assert_eq!(idx.dir_generation(), g0);
+        assert!(idx.apply(&Change::Delete { frn: 200 }));
+        assert_eq!(idx.dir_generation(), g0);
+        assert!(idx.apply(&Change::Upsert {
+            frn: 300,
+            parent_frn: 100,
+            attrs: FILE_ATTRIBUTE_DIRECTORY,
+            name: "Sub".into(),
+        }));
+        assert_eq!(idx.dir_generation(), g0 + 1);
+        assert!(idx.apply(&Change::Delete { frn: 300 }));
+        assert_eq!(idx.dir_generation(), g0 + 2);
     }
 
     /// 合成性能测试：`cargo test --release -p ss-core -- --ignored --nocapture`。

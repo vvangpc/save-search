@@ -33,7 +33,11 @@ pub struct OpenFolder {
 /// 返回已打开的资源管理器文件夹，最上层的窗口在前，相同路径只保留最上层的。失败返回空。
 pub fn enumerate_open_folders_by_z_order() -> Vec<OpenFolder> {
     let folders = collect_open_folders();
-    let wanted: Vec<isize> = folders.iter().map(|f| f.hwnd).collect();
+    // Win11 多标签资源管理器多个标签页共享同一个顶层 HWND；
+    // 先对 wanted 去重，避免 top_level_z_order 中 order.len() 永远达不到 wanted.len()。
+    let mut wanted: Vec<isize> = folders.iter().map(|f| f.hwnd).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
     sort_and_dedup_by_z_order(folders, &top_level_z_order(&wanted))
 }
 
@@ -43,7 +47,11 @@ fn sort_and_dedup_by_z_order(mut folders: Vec<OpenFolder>, z_order: &[isize]) ->
     folders.sort_by_key(|f| rank(f.hwnd));
     let mut out: Vec<OpenFolder> = Vec::with_capacity(folders.len());
     for folder in folders {
-        if !out.iter().any(|f| f.path.eq_ignore_ascii_case(&folder.path)) {
+        let norm = folder.path.trim_end_matches('\\');
+        if !out
+            .iter()
+            .any(|f| f.path.trim_end_matches('\\').eq_ignore_ascii_case(norm))
+        {
             out.push(folder);
         }
     }
@@ -155,5 +163,16 @@ mod tests {
             sorted,
             [folder(3, "c:\\A"), folder(2, "C:\\b"), folder(4, "C:\\unknown")]
         );
+    }
+
+    #[test]
+    fn duplicate_hwnd_tabs_keep_relative_order_and_dedup_trailing_slash() {
+        let folders = vec![
+            folder(10, "D:\\Proj\\"),
+            folder(10, "D:\\Docs"),
+            folder(20, "d:\\proj"),
+        ];
+        let sorted = sort_and_dedup_by_z_order(folders, &[10, 20]);
+        assert_eq!(sorted, [folder(10, "D:\\Proj\\"), folder(10, "D:\\Docs")]);
     }
 }

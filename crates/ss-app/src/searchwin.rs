@@ -1,9 +1,12 @@
-//! 搜索窗口：搜索框 + 盘符下拉 + 分类标签栏 + **自绘平滑滚动结果列表**。
+//! 搜索窗口（方案 B：Spotlight / Raycast 极净浅色悬浮命令面板）。
 //!
-//! 结果列表是自绘的逐像素虚拟列表（带惯性缓动动画 + 整窗双缓冲），滚动顺滑无闪烁。
-//! 全局热键 Alt+Space 弹出/隐藏；输入即时搜索；分类标签筛选；回车/双击定位；Ctrl+双击打开；Esc 隐藏。
+//! - 无系统标题栏圆角悬浮窗：点击外部失焦自动隐藏（弹出菜单期间保持），顶部空白区可拖动，
+//!   右上角提供设置按钮；Win11 使用系统 DWM 圆角与投影，Win10 自动裁剪圆角与 1px 边框。
+//! - 搜索结果使用 DIBSection 双缓冲平滑虚拟列表，支持命中高亮、已就绪盘先可搜、
+//!   空输入页可点击语法芯片、以及清空搜索框即清除记忆。
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,25 +22,27 @@ use ss_ui_model::{
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, DeleteObject, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, SetBkColor, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, HGDIOBJ,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
+    InvalidateRect, MonitorFromPoint, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_C, VK_CONTROL, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_C, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT,
+    VK_UP,
 };
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, WM_MOUSELEAVE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::meta::{self, RowMeta};
+use crate::paint::{self, measure as measure_text, measure_in, text as draw_text};
 use crate::search_worker::{self, Done, Job};
-use crate::paint::{measure as measure_text, text as draw_text};
 use crate::theme::Theme;
-use crate::{icons, paint, theme};
+use crate::{icons, theme};
 
 pub type SharedCatalog = Arc<RwLock<Option<Catalog>>>;
 
@@ -52,21 +57,27 @@ pub const WM_APP_META_READY: u32 = WM_APP + 7;
 const EDIT_ID: u32 = 101;
 const COMBO_ID: u32 = 103;
 const SCOPE_ID: u32 = 104;
-/// 圆角半径（96 DPI）。
-const RADIUS: i32 = 6;
-/// 输入区和标签栏的高度（96 DPI）。
-const INPUT_H: i32 = 48;
-const BAR_H: i32 = 40;
+const SETTINGS_ID: u32 = 105;
 const CAT_BASE: u32 = 300;
+
+/// 逻辑尺寸（96 DPI）。
+const WIN_W: i32 = 760;
+const WIN_H: i32 = 528;
+const RADIUS: i32 = 7;
+const INPUT_H: i32 = 56;
+const BAR_H: i32 = 38;
+const FOOT_H: i32 = 34;
+const BANNER_H: i32 = 34;
+const ITEM_H: i32 = 48;
+
 const ANIM_TIMER: usize = 1;
 const TOAST_TIMER: usize = 2;
 const TOAST_MS: u32 = 2400;
-/// 大小和时间缓存的上限，超过时清空。
-const META_CACHE_MAX: usize = 400;
-const EM_GETSEL: u32 = 0x00B0;
+const META_CACHE_MAX: usize = 600;
 
-const EN_CHANGE: u32 = 0x0300;
+const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
+const EN_CHANGE: u32 = 0x0300;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_RESETCONTENT: u32 = 0x014B;
 const CB_GETCURSEL: u32 = 0x0147;
@@ -88,10 +99,10 @@ const CATS: [(Category, &str, &str); 8] = [
 ];
 
 mod st {
+    pub const WS_POPUP: u32 = 0x8000_0000;
     pub const WS_CHILD: u32 = 0x4000_0000;
     pub const WS_VISIBLE: u32 = 0x1000_0000;
     pub const WS_TABSTOP: u32 = 0x0001_0000;
-    pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
     pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
     pub const ES_AUTOHSCROLL: u32 = 0x0080;
     pub const CBS_DROPDOWNLIST: u32 = 0x0003;
@@ -99,8 +110,8 @@ mod st {
     pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 }
 
-/// 可点击文字或按钮的动作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 可点击文字、按钮或语法芯片的动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Act {
     SearchAllScopes,
     ClearCategory,
@@ -109,18 +120,20 @@ enum Act {
     /// 打开或定位选中项，参数表示是否直接打开文件。
     Activate(bool),
     CopyPath,
+    /// 点击空输入页的语法芯片，一键填入搜索框。
+    FillSyntax(&'static str),
 }
 
-/// 空输入页的语法提示。
-const HINTS: [(&str, &str); 5] = [
-    ("report 2024", "同时包含两个词"),
-    ("*.pdf", "以 .pdf 结尾"),
-    ("ext:pdf,docx", "按扩展名筛选"),
-    ("dir:", "只看文件夹"),
-    ("工作\\ 报告", "路径包含“工作”、文件名包含“报告”"),
+/// 空输入页的可点击语法芯片。
+const HINTS: [(&str, &str); 6] = [
+    ("report 2026", "空格分词取交集"),
+    ("*.pdf", "以 .pdf 结尾匹配"),
+    ("ext:pdf,docx", "按多扩展名筛选"),
+    ("dir:", "仅搜索文件夹"),
+    ("工作\\ 报告", "路径含“工作”且名含“报告”"),
+    ("re?ort*", "通配单个字符与任意前缀"),
 ];
 
-/// 一次搜索的结果摘要（`results` 之外的部分）。
 #[derive(Default)]
 struct Summary {
     total_hits: usize,
@@ -141,7 +154,11 @@ pub fn record_index_state(letter: char, state: DriveState) -> bool {
                 p.done = done;
                 p.estimated = estimated;
             }
-            None => building.push(BuildProgress { letter, done, estimated }),
+            None => building.push(BuildProgress {
+                letter,
+                done,
+                estimated,
+            }),
         }
         true
     } else {
@@ -165,27 +182,33 @@ struct Ui {
     banner_wnd: HWND,
     foot_wnd: HWND,
     cats: Vec<HWND>,
-    /// 空输入页的分组标题在这些行之前：最近位置、收藏。-1 表示这一组没有内容。
     heads: [i32; 2],
     scope_btn: HWND,
-    /// 上次布局时分类标签的宽度，没有变化时不重排。
+    settings_btn: HWND,
     tab_widths: Vec<i32>,
-    /// 正在拖动滚动条：鼠标相对滑块顶部的位置。
     drag_grab: Option<i32>,
     foot_hits: Vec<(RECT, Act)>,
     font_query: HFONT,
+    font_name: HFONT,
+    font_ui: HFONT,
+    font_path: HFONT,
+    font_mono: HFONT,
     font_title: HFONT,
+    font_icon: HFONT,
     font_chevron: HFONT,
     counts: CategoryCounts,
-    metas: Vec<(String, Rc<RowMeta>)>,
+    /// O(1) 哈希表缓存可见行元数据。
+    metas: HashMap<String, Rc<RowMeta>>,
     toast: Option<String>,
     seq: RequestSeq,
-    /// 当前结果对应的索引版本。
     shown_generation: u64,
+    reset_position_pending: bool,
     extra_h: i32,
     query_text: String,
     summary: Summary,
+    /// 至少有一个盘已就绪（或全部初始化流程已结束）即可开放搜索。
     index_ready: bool,
+    wanted_scope: String,
     failed: Vec<DriveFailure>,
     total_files: usize,
     view_body: Body,
@@ -193,21 +216,18 @@ struct Ui {
     status: String,
     list_hits: Vec<(RECT, Act)>,
     banner_hits: Vec<(RECT, Act)>,
-    /// Rc：绘制时克隆一次句柄即可在 RefCell 借用外读取，不必每帧逐项 clone 字符串
     results: Rc<Vec<SearchResult>>,
     drives: Vec<char>,
     presets: Vec<String>,
     category: Category,
     catalog: SharedCatalog,
-    font_ui: HFONT,
-    font_path: HFONT,
-    font_icon: HFONT,
     item_h: i32,
     dpi: i32,
     combo_w: i32,
-    /// 系统设置允许动画。
     animate: bool,
-    // 平滑滚动状态
+    rounded_by_system: bool,
+    /// 弹出系统右键菜单或范围下拉菜单期间屏蔽失焦自动隐藏。
+    in_menu: bool,
     scroll_y: f32,
     target_y: f32,
     sel: i32,
@@ -217,6 +237,15 @@ struct Ui {
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+}
+
+/// 搜索窗当前是否可见（供后台 USN 轮询判断是否需要唤醒 UI 线程）。
+pub fn is_visible() -> bool {
+    let raw = crate::SEARCH_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if raw == 0 {
+        return false;
+    }
+    unsafe { IsWindowVisible(HWND(raw as *mut c_void)) }.as_bool()
 }
 
 fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -232,13 +261,12 @@ fn set_font(hwnd: HWND, f: HFONT) {
     send(hwnd, WM_SETFONT, f.0 as usize, 1);
 }
 
-/// 结果行的高度（96 DPI）。
-const ITEM_H: i32 = 44;
-
 struct Fonts {
+    query: HFONT,
+    name: HFONT,
     ui: HFONT,
     path: HFONT,
-    query: HFONT,
+    mono: HFONT,
     title: HFONT,
     icon: HFONT,
     chevron: HFONT,
@@ -247,9 +275,11 @@ struct Fonts {
 unsafe fn make_fonts(dpi: i32) -> Fonts {
     let sc = |v: i32| v * dpi / 96;
     Fonts {
-        ui: paint::ui_font(sc(14), 400),
+        query: paint::ui_font(sc(17), 500),
+        name: paint::ui_font(sc(14), 600),
+        ui: paint::ui_font(sc(13), 500),
         path: paint::ui_font(sc(12), 400),
-        query: paint::ui_font(sc(18), 400),
+        mono: paint::mono_font(sc(12), 400),
         title: paint::ui_font(sc(16), 600),
         icon: paint::icon_font(sc(16), 400),
         chevron: paint::icon_font(sc(9), 400),
@@ -265,7 +295,6 @@ fn sc_dpi(v: i32) -> i32 {
     v * dpi / 96
 }
 
-/// 根据当前选中项文本，自适应调整范围下拉框宽度并重排。
 fn update_combo_width() {
     let (search, combo, font) =
         match UI.with(|c| c.borrow().as_ref().map(|u| (u.search_hwnd, u.combo, u.font_ui))) {
@@ -277,9 +306,9 @@ fn update_combo_width() {
     let mut client = RECT::default();
     let _ = unsafe { GetClientRect(search, &mut client) };
     let cw_total = client.right - client.left;
-    let min_w = sc_dpi(92);
+    let min_w = sc_dpi(84);
     let max_w = (cw_total / 3).max(min_w);
-    let w = (tw + sc_dpi(38)).clamp(min_w, max_w);
+    let w = (tw + sc_dpi(34)).clamp(min_w, max_w);
     UI.with(|c| {
         if let Some(u) = c.borrow_mut().as_mut() {
             u.combo_w = w;
@@ -295,6 +324,7 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
         let hinstance = HINSTANCE(GetModuleHandleW(None)?.0);
         let class = w!("SaveSearchSearchWnd");
         let wc = WNDCLASSW {
+            style: CS_DROPSHADOW,
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance,
             lpszClassName: class,
@@ -304,7 +334,6 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
         };
         RegisterClassW(&wc);
 
-        // 横幅和状态栏共用的自绘窗口类
         let strip_class = w!("SaveSearchStrip");
         let wcs = WNDCLASSW {
             lpfnWndProc: Some(strip_proc),
@@ -315,7 +344,6 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
         };
         RegisterClassW(&wcs);
 
-        // 自绘结果列表的窗口类（CS_DBLCLKS：启用双击消息 WM_LBUTTONDBLCLK）
         let list_class = w!("SaveSearchResults");
         let wcl = WNDCLASSW {
             style: CS_DBLCLKS,
@@ -327,13 +355,20 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
         };
         RegisterClassW(&wcl);
 
+        // 无系统标题栏圆角悬浮命令面板
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(st::WS_EX_TOOLWINDOW),
             class,
-            w!("SaveSearch 搜索"),
-            WINDOW_STYLE(st::WS_OVERLAPPEDWINDOW | st::WS_CLIPCHILDREN),
-            0, 0, 820, 560,
-            None, None, Some(hinstance), None,
+            w!("SaveSearch"),
+            WINDOW_STYLE(st::WS_POPUP | st::WS_CLIPCHILDREN),
+            0,
+            0,
+            WIN_W,
+            WIN_H,
+            None,
+            None,
+            Some(hinstance),
+            None,
         )?;
 
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
@@ -344,61 +379,98 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
             w!("EDIT"),
             PCWSTR::null(),
             WINDOW_STYLE(st::WS_CHILD | st::WS_VISIBLE | st::WS_TABSTOP | st::ES_AUTOHSCROLL),
-            0, 0, 10, 10,
+            0,
+            0,
+            10,
+            10,
             Some(hwnd),
             Some(HMENU(EDIT_ID as usize as *mut c_void)),
-            Some(hinstance), None,
+            Some(hinstance),
+            None,
         )?;
-        // 隐藏的下拉框只用来保存范围列表，界面上显示的是 scope_btn
         let combo = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("COMBOBOX"),
             PCWSTR::null(),
             WINDOW_STYLE(st::WS_CHILD | st::CBS_DROPDOWNLIST),
-            0, 0, 10, 260,
+            0,
+            0,
+            10,
+            260,
             Some(hwnd),
             Some(HMENU(COMBO_ID as usize as *mut c_void)),
-            Some(hinstance), None,
+            Some(hinstance),
+            None,
         )?;
         let scope_btn = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("BUTTON"),
             PCWSTR::null(),
             WINDOW_STYLE(st::WS_CHILD | st::WS_VISIBLE | st::BS_OWNERDRAW),
-            0, 0, 10, 10,
+            0,
+            0,
+            10,
+            10,
             Some(hwnd),
             Some(HMENU(SCOPE_ID as usize as *mut c_void)),
-            Some(hinstance), None,
+            Some(hinstance),
+            None,
+        )?;
+        let settings_btn = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            PCWSTR::null(),
+            WINDOW_STYLE(st::WS_CHILD | st::WS_VISIBLE | st::BS_OWNERDRAW),
+            0,
+            0,
+            10,
+            10,
+            Some(hwnd),
+            Some(HMENU(SETTINGS_ID as usize as *mut c_void)),
+            Some(hinstance),
+            None,
         )?;
         let list = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             list_class,
             PCWSTR::null(),
             WINDOW_STYLE(st::WS_CHILD | st::WS_VISIBLE),
-            0, 0, 10, 10,
+            0,
+            0,
+            10,
+            10,
             Some(hwnd),
             None,
-            Some(hinstance), None,
+            Some(hinstance),
+            None,
         )?;
         let banner_wnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             strip_class,
             PCWSTR::null(),
             WINDOW_STYLE(st::WS_CHILD),
-            0, 0, 10, 10,
+            0,
+            0,
+            10,
+            10,
             Some(hwnd),
             None,
-            Some(hinstance), None,
+            Some(hinstance),
+            None,
         )?;
         let foot_wnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             strip_class,
             PCWSTR::null(),
             WINDOW_STYLE(st::WS_CHILD | st::WS_VISIBLE),
-            0, 0, 10, 10,
+            0,
+            0,
+            10,
+            10,
             Some(hwnd),
             None,
-            Some(hinstance), None,
+            Some(hinstance),
+            None,
         )?;
 
         let mut cats = Vec::new();
@@ -409,10 +481,14 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
                 w!("BUTTON"),
                 PCWSTR(wl.as_ptr()),
                 WINDOW_STYLE(st::WS_CHILD | st::WS_VISIBLE | st::BS_OWNERDRAW),
-                0, 0, 10, 10,
+                0,
+                0,
+                10,
+                10,
                 Some(hwnd),
                 Some(HMENU((CAT_BASE + i as u32) as usize as *mut c_void)),
-                Some(hinstance), None,
+                Some(hinstance),
+                None,
             )?;
             cats.push(b);
         }
@@ -426,6 +502,8 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
         add_combo(combo, "全部盘");
         send(combo, CB_SETCURSEL, 0, 0);
 
+        let rounded_by_system = theme::round_corners(hwnd);
+
         UI.with(|c| {
             *c.borrow_mut() = Some(Ui {
                 search_hwnd: hwnd,
@@ -437,21 +515,29 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
                 cats,
                 heads: [-1, -1],
                 scope_btn,
+                settings_btn,
                 tab_widths: Vec::new(),
                 drag_grab: None,
                 foot_hits: Vec::new(),
                 font_query: fonts.query,
+                font_name: fonts.name,
+                font_ui: fonts.ui,
+                font_path: fonts.path,
+                font_mono: fonts.mono,
                 font_title: fonts.title,
+                font_icon: fonts.icon,
                 font_chevron: fonts.chevron,
                 counts: CategoryCounts::default(),
-                metas: Vec::new(),
+                metas: HashMap::with_capacity(64),
                 toast: None,
                 seq: RequestSeq::default(),
                 shown_generation: 0,
+                reset_position_pending: false,
                 extra_h: 0,
                 query_text: String::new(),
                 summary: Summary::default(),
                 index_ready: false,
+                wanted_scope: ss_config::load_settings().last_scope,
                 failed: Vec::new(),
                 total_files: 0,
                 view_body: Body::Home,
@@ -467,13 +553,12 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
                     CATS.iter().find(|c| c.2 == key).map_or(Category::All, |c| c.0)
                 },
                 catalog: catalog.clone(),
-                font_ui: fonts.ui,
-                font_path: fonts.path,
-                font_icon: fonts.icon,
                 item_h: sc(ITEM_H),
                 dpi,
-                combo_w: sc(92),
+                combo_w: sc(88),
                 animate: animations_enabled(),
+                rounded_by_system,
+                in_menu: false,
                 scroll_y: 0.0,
                 target_y: 0.0,
                 sel: -1,
@@ -482,10 +567,8 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
             });
         });
 
-        theme::apply_window(hwnd);
         search_worker::start(catalog, hwnd.0 as isize);
         layout(hwnd);
-        // 跨重启记忆：预填上次搜索词（显示时由 toggle 全选，用户打字即整体覆盖）
         let last = ss_config::last_query();
         if !last.is_empty() {
             set_text(edit, &last);
@@ -502,47 +585,83 @@ unsafe fn layout(hwnd: HWND) {
     }
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
-    let cw = UI.with(|c| c.borrow().as_ref().map(|u| u.combo_w).unwrap_or(sc_dpi(92)));
-    let (input_h, bar_h, foot_h, banner_h) = (sc_dpi(INPUT_H), sc_dpi(BAR_H), sc_dpi(30), sc_dpi(32));
-    // 先取句柄并释放借用，再在借用外 MoveWindow——MoveWindow(list) 会同步回调
-    // results_proc 的 WM_SIZE（内部 borrow_mut），若此时仍持借用会 RefCell 双借用崩溃。
-    let Some((edit, scope_btn, list, banner_wnd, foot_wnd, has_banner)) = UI.with(|c| {
-        c.borrow().as_ref().map(|u| {
-            (u.edit, u.scope_btn, u.list, u.banner_wnd, u.foot_wnd, u.view_banner.is_some())
+    let Some((edit, scope_btn, settings_btn, list, banner_wnd, foot_wnd, has_banner, cw, by_sys)) =
+        UI.with(|c| {
+            c.borrow().as_ref().map(|u| {
+                (
+                    u.edit,
+                    u.scope_btn,
+                    u.settings_btn,
+                    u.list,
+                    u.banner_wnd,
+                    u.foot_wnd,
+                    u.view_banner.is_some(),
+                    u.combo_w,
+                    u.rounded_by_system,
+                )
+            })
         })
-    }) else {
+    else {
         return;
     };
+
+    // Win10 下留出 1px 边框安全区，避免子控件覆盖自绘圆角描边
+    let edge = if by_sys { 0 } else { 1 };
+    let (input_h, bar_h, foot_h, banner_h) = (
+        sc_dpi(INPUT_H),
+        sc_dpi(BAR_H),
+        sc_dpi(FOOT_H),
+        sc_dpi(BANNER_H),
+    );
+    let pad = sc_dpi(14);
+    let btn_s = sc_dpi(30);
+    let set_x = w - edge - pad - btn_s;
+    let set_y = edge + (input_h - btn_s) / 2;
+    let _ = MoveWindow(settings_btn, set_x, set_y, btn_s, btn_s, true);
+
+    let scope_h = sc_dpi(28);
+    let scope_x = set_x - sc_dpi(6) - cw;
+    let scope_y = edge + (input_h - scope_h) / 2;
+    let _ = MoveWindow(scope_btn, scope_x, scope_y, cw, scope_h, true);
+
     let edit_h = sc_dpi(26);
-    let edit_x = sc_dpi(42);
-    let _ = MoveWindow(edit, edit_x, (input_h - edit_h) / 2, w - edit_x - sc_dpi(14), edit_h, true);
-    let (ctl_h, m) = (sc_dpi(28), sc_dpi(10));
-    let ctl_y = input_h + (bar_h - ctl_h) / 2;
-    let _ = MoveWindow(scope_btn, w - m - cw, ctl_y, cw, ctl_h, true);
-    layout_tabs(w - 2 * m - cw - sc_dpi(8), m, ctl_y, ctl_h, true);
-    let mut list_y = input_h + bar_h;
+    let edit_x = edge + sc_dpi(46);
+    let edit_w = (scope_x - edit_x - sc_dpi(10)).max(sc_dpi(80));
+    let _ = MoveWindow(edit, edit_x, edge + (input_h - edit_h) / 2, edit_w, edit_h, true);
+
+    let tab_h = sc_dpi(26);
+    let tab_y = edge + input_h + (bar_h - tab_h) / 2;
+    layout_tabs(w - edge * 2 - pad * 2, edge + pad, tab_y, tab_h, true);
+
+    let mut list_y = edge + input_h + bar_h;
+    let inner_w = (w - edge * 2).max(10);
     if has_banner {
-        let _ = MoveWindow(banner_wnd, 0, list_y, w, banner_h, true);
+        let _ = MoveWindow(banner_wnd, edge, list_y, inner_w, banner_h, true);
         let _ = ShowWindow(banner_wnd, SW_SHOWNA);
         list_y += banner_h;
     } else {
         let _ = ShowWindow(banner_wnd, SW_HIDE);
     }
-    let list_h = h - list_y - foot_h;
-    let _ = MoveWindow(list, 0, list_y, w, list_h.max(sc_dpi(40)), true);
-    let _ = MoveWindow(foot_wnd, 0, h - foot_h, w, foot_h, true);
+    let list_h = (h - edge - list_y - foot_h).max(sc_dpi(40));
+    let _ = MoveWindow(list, edge, list_y, inner_w, list_h, true);
+    let _ = MoveWindow(foot_wnd, edge, h - edge - foot_h, inner_w, foot_h, true);
+
+    if !by_sys {
+        let d = sc_dpi(16);
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+        SetWindowRgn(hwnd, Some(rgn), true);
+    }
 }
 
-/// 按内容排分类标签。放不下时平分宽度。
 unsafe fn layout_tabs(avail: i32, left: i32, y: i32, h: i32, force: bool) {
     let Some(cats) = UI.with(|c| c.borrow().as_ref().map(|u| u.cats.clone())) else {
         return;
     };
-    let gap = sc_dpi(2);
+    let gap = sc_dpi(4);
     let mut widths: Vec<i32> = CATS.iter().map(|c| tab_width(c.0, c.1)).collect();
     let total: i32 = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1);
     if total > avail {
-        let each = (avail - gap * (widths.len() as i32 - 1)) / widths.len() as i32;
+        let each = ((avail - gap * (widths.len() as i32 - 1)) / widths.len() as i32).max(sc_dpi(34));
         widths.iter_mut().for_each(|w| *w = each);
     }
     let same = UI.with(|c| c.borrow().as_ref().is_some_and(|u| u.tab_widths == widths));
@@ -561,7 +680,6 @@ unsafe fn layout_tabs(avail: i32, left: i32, y: i32, h: i32, force: bool) {
     });
 }
 
-/// 系统的“显示动画”设置。读取失败时按允许处理。
 fn animations_enabled() -> bool {
     let mut on = windows::core::BOOL(1);
     let _ = unsafe {
@@ -575,17 +693,27 @@ fn animations_enabled() -> bool {
     on.as_bool()
 }
 
-/// 窗口移到 DPI 不同的显示器：重算字体、行高和布局。
 unsafe fn on_dpi_changed(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
     let dpi = ((wp.0 & 0xFFFF) as i32).max(96);
     let fonts = make_fonts(dpi);
     let Some((old, edit, cats)) = UI.with(|c| {
         c.borrow_mut().as_mut().map(|u| {
-            let old = [u.font_ui, u.font_path, u.font_query, u.font_title, u.font_icon, u.font_chevron];
+            let old = [
+                u.font_query,
+                u.font_name,
+                u.font_ui,
+                u.font_path,
+                u.font_mono,
+                u.font_title,
+                u.font_icon,
+                u.font_chevron,
+            ];
             let old_dpi = u.dpi.max(1);
+            u.font_query = fonts.query;
+            u.font_name = fonts.name;
             u.font_ui = fonts.ui;
             u.font_path = fonts.path;
-            u.font_query = fonts.query;
+            u.font_mono = fonts.mono;
             u.font_title = fonts.title;
             u.font_icon = fonts.icon;
             u.font_chevron = fonts.chevron;
@@ -607,24 +735,21 @@ unsafe fn on_dpi_changed(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
     for f in old {
         let _ = DeleteObject(HGDIOBJ(f.0));
     }
-    // 建议的矩形由系统给出，移动后会触发 WM_SIZE 重新布局
     let r = &*(lp.0 as *const RECT);
     let _ = MoveWindow(hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
     update_combo_width();
     let _ = InvalidateRect(Some(hwnd), None, true);
 }
 
-/// 在鼠标所在显示器的工作区居中偏上（原先固定按主屏尺寸算，多显示器时总弹在主屏）。
 unsafe fn center(hwnd: HWND) {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    // 按目标显示器的 DPI 计算大小，窗口可能还在另一块显示器上
     let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
     let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
     let dpi = (dpi_x as i32).max(96);
-    let w = 820 * dpi / 96;
-    let h = 560 * dpi / 96;
+    let w = WIN_W * dpi / 96;
+    let h = WIN_H * dpi / 96;
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -633,15 +758,14 @@ unsafe fn center(hwnd: HWND) {
         let wr = mi.rcWork;
         (
             wr.left + (wr.right - wr.left - w) / 2,
-            wr.top + (wr.bottom - wr.top - h) / 3,
+            wr.top + (wr.bottom - wr.top - h) / 4,
         )
     } else {
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
-        ((sw - w) / 2, (sh - h) / 3)
+        ((sw - w) / 2, (sh - h) / 4)
     };
     let _ = MoveWindow(hwnd, x, y, w, h, true);
-    // 跨显示器时第一次移动触发 WM_DPICHANGED，系统建议的矩形可能和这里不同，再定位一次
     let _ = MoveWindow(hwnd, x, y, w, h, true);
 }
 
@@ -662,14 +786,15 @@ fn set_text(hwnd: HWND, s: &str) {
     }
 }
 
-/// 重建搜索范围下拉框：全部盘 + 各盘 + 预设文件夹。索引就绪后或设置变更后调用。
+/// 重建搜索范围下拉框：全部盘 + 已就绪各盘 + 预设文件夹。
+/// 支持「已就绪盘先可搜」：只要已有至少一块就绪盘（或无待建盘）即开放搜索。
 pub fn refresh_scopes() {
     let (combo, cat_arc) =
         match UI.with(|c| c.borrow().as_ref().map(|u| (u.combo, u.catalog.clone()))) {
             Some(t) => t,
             None => return,
         };
-    let (letters, failed, total_files) = {
+    let (letters, failed, total_files, has_pending) = {
         let g = cat_arc.read();
         match g.as_ref() {
             Some(cat) => {
@@ -677,26 +802,27 @@ pub fn refresh_scopes() {
                     .drive_statuses()
                     .into_iter()
                     .filter_map(|s| match s.state {
-                        DriveState::Failed { reason } => {
-                            Some(DriveFailure { letter: s.letter, reason })
-                        }
+                        DriveState::Failed { reason } => Some(DriveFailure {
+                            letter: s.letter,
+                            reason,
+                        }),
                         _ => None,
                     })
                     .collect();
-                (cat.drive_letters(), failed, cat.total_nodes())
+                (
+                    cat.drive_letters(),
+                    failed,
+                    cat.total_nodes(),
+                    cat.has_pending_drives(),
+                )
             }
             None => return,
         }
     };
+    let ready_now = !letters.is_empty() || !has_pending;
     let settings = ss_config::load_settings();
-    // 索引第一次就绪时恢复上次的范围，之后（设置变更）保持当前选择
-    let already_ready = UI.with(|c| c.borrow().as_ref().is_some_and(|u| u.index_ready));
-    let wanted = if already_ready {
-        let (drive, folder) = selected_scope(combo);
-        scope_key(drive, folder.as_deref())
-    } else {
-        settings.last_scope
-    };
+    let old = selected_scope(combo);
+    let previous = scope_key(old.0, old.1.as_deref());
     let presets = settings.preset_folders;
     send(combo, CB_RESETCONTENT, 0, 0);
     add_combo(combo, "全部盘");
@@ -706,21 +832,52 @@ pub fn refresh_scopes() {
     for f in &presets {
         add_combo(combo, &format!("文件夹 {f}"));
     }
-    send(combo, CB_SETCURSEL, scope_index(&wanted, &letters, &presets), 0);
+    let (idx, keep_position) = UI.with(|c| {
+        let mut ui = c.borrow_mut();
+        let ui = ui.as_mut().expect("search window initialized");
+        refresh_scope_choice(&mut ui.wanted_scope, &previous, &letters, &presets, has_pending)
+    });
+    send(combo, CB_SETCURSEL, idx, 0);
     UI.with(|c| {
         if let Some(ui) = c.borrow_mut().as_mut() {
             ui.drives = letters;
             ui.presets = presets;
-            ui.index_ready = true;
+            ui.index_ready = ready_now;
             ui.failed = failed;
             ui.total_files = total_files;
+        }
+    });
+    update_combo_width();
+    start_search(keep_position);
+}
+
+fn refresh_scope_choice(
+    wanted: &mut String,
+    previous: &str,
+    drives: &[char],
+    presets: &[String],
+    pending: bool,
+) -> (usize, bool) {
+    let index = scope_index(wanted, drives, presets);
+    if index == 0 && !pending {
+        wanted.clear();
+    }
+    let visible = if index == 0 { "" } else { wanted.as_str() };
+    (index, visible == previous)
+}
+
+fn choose_scope(combo: HWND, index: usize) {
+    send(combo, CB_SETCURSEL, index, 0);
+    let (drive, folder) = selected_scope(combo);
+    UI.with(|c| {
+        if let Some(ui) = c.borrow_mut().as_mut() {
+            ui.wanted_scope = scope_key(drive, folder.as_deref());
         }
     });
     update_combo_width();
     do_search();
 }
 
-/// 当前下拉选择 → (盘符过滤, 文件夹过滤)。0=全部盘；1..=盘符；其后=预设文件夹。
 fn selected_scope(combo: HWND) -> (Option<char>, Option<String>) {
     let sel = send(combo, CB_GETCURSEL, 0, 0);
     if sel <= 0 {
@@ -741,7 +898,7 @@ fn selected_scope(combo: HWND) -> (Option<char>, Option<String>) {
     })
 }
 
-/// 空输入页的行：先最近位置后收藏。已收藏的位置只出现在收藏组。返回行和分组标题的位置。
+/// 空输入页的行：先最近位置后收藏，统一裁剪末尾反斜杠去重。
 fn home_rows() -> (Vec<SearchResult>, [i32; 2]) {
     let to_row = |path: String| SearchResult {
         name: leaf_of(&path).to_string(),
@@ -752,13 +909,21 @@ fn home_rows() -> (Vec<SearchResult>, [i32; 2]) {
     let favorites = ss_config::favorites();
     let mut rows: Vec<SearchResult> = ss_config::recent()
         .into_iter()
-        .filter(|p| !favorites.iter().any(|f| f.eq_ignore_ascii_case(p)))
+        .filter(|p| {
+            let pn = p.trim_end_matches('\\');
+            !favorites
+                .iter()
+                .any(|f| f.trim_end_matches('\\').eq_ignore_ascii_case(pn))
+        })
         .map(to_row)
         .collect();
     let recent = rows.len() as i32;
     let has_favorites = !favorites.is_empty();
     rows.extend(favorites.into_iter().map(to_row));
-    let heads = [if recent > 0 { 0 } else { -1 }, if has_favorites { recent } else { -1 }];
+    let heads = [
+        if recent > 0 { 0 } else { -1 },
+        if has_favorites { recent } else { -1 },
+    ];
     (rows, heads)
 }
 
@@ -770,25 +935,35 @@ fn to_scope(drive: Option<char>, folder: Option<String>) -> Scope {
     }
 }
 
-/// 用户改变了搜索条件：选中第一条。
 fn do_search() {
     start_search(false);
 }
 
-/// 发起搜索。新结果到达前保留旧列表；空输入和索引未就绪时不需要工作线程。
 fn start_search(keep_position: bool) {
     let Some((edit, combo, category, ready)) = UI.with(|c| {
-        c.borrow().as_ref().map(|u| (u.edit, u.combo, u.category, u.index_ready))
+        c.borrow()
+            .as_ref()
+            .map(|u| (u.edit, u.combo, u.category, u.index_ready))
     }) else {
         return;
     };
     let query = get_text(edit);
     let q = query.trim().to_string();
-    let seq = UI.with(|c| c.borrow_mut().as_mut().map(|u| u.seq.begin())).unwrap_or(0);
+    let (seq, keep_position) = UI.with(|c| {
+        let mut state = c.borrow_mut();
+        let ui = state.as_mut().expect("search window initialized");
+        // 逐盘通知可能替换还在排队的手动查询，沿用那次查询的重置意图。
+        ui.reset_position_pending |= !keep_position;
+        (ui.seq.begin(), !ui.reset_position_pending)
+    });
     if q.is_empty() || !ready {
         search_worker::submit(None);
-        let (rows, heads) = if q.is_empty() { home_rows() } else { (Vec::new(), [-1, -1]) };
-        show_results(q, rows, heads, Summary::default(), false);
+        let (rows, heads) = if q.is_empty() {
+            home_rows()
+        } else {
+            (Vec::new(), [-1, -1])
+        };
+        show_results(q, rows, heads, Summary::default(), keep_position);
         return;
     }
     let (drive, folder) = selected_scope(combo);
@@ -805,7 +980,6 @@ fn start_search(keep_position: bool) {
     }));
 }
 
-/// 工作线程的结果到达。过期的直接丢弃。
 fn on_search_done(done: Done) {
     let current = UI.with(|c| c.borrow().as_ref().is_some_and(|u| u.seq.is_current(done.seq)));
     if !current {
@@ -824,7 +998,6 @@ fn on_search_done(done: Done) {
     UI.with(|c| {
         if let Some(u) = c.borrow_mut().as_mut() {
             if u.shown_generation != resp.generation {
-                // 文件可能变了，缓存的大小和时间不再可靠
                 u.metas.clear();
             }
             u.shown_generation = resp.generation;
@@ -834,11 +1007,16 @@ fn on_search_done(done: Done) {
     show_results(done.query, resp.items, [-1, -1], summary, done.keep_position);
 }
 
-/// 窗口可见且索引有变化时重新搜索。任何时候都不等写锁，忙就留到下一轮。
 fn refresh_if_stale() {
     let Some((search, catalog, shown, query_empty, ready)) = UI.with(|c| {
         c.borrow().as_ref().map(|u| {
-            (u.search_hwnd, u.catalog.clone(), u.shown_generation, u.query_text.is_empty(), u.index_ready)
+            (
+                u.search_hwnd,
+                u.catalog.clone(),
+                u.shown_generation,
+                u.query_text.is_empty(),
+                u.index_ready,
+            )
         })
     }) else {
         return;
@@ -847,7 +1025,9 @@ fn refresh_if_stale() {
         return;
     }
     if ready && !query_empty {
-        let generation = catalog.try_read().and_then(|g| g.as_ref().map(|cat| cat.generation()));
+        let generation = catalog
+            .try_read()
+            .and_then(|g| g.as_ref().map(|cat| cat.generation()));
         if generation.is_some_and(|g| g != shown) {
             start_search(true);
         }
@@ -855,12 +1035,23 @@ fn refresh_if_stale() {
     refresh_view();
 }
 
-/// 显示一次搜索的结果。
-fn show_results(query: String, items: Vec<SearchResult>, heads: [i32; 2], summary: Summary, keep_position: bool) {
+fn show_results(
+    query: String,
+    items: Vec<SearchResult>,
+    heads: [i32; 2],
+    summary: Summary,
+    keep_position: bool,
+) {
     let Some(list) = UI.with(|c| c.borrow().as_ref().map(|u| u.list)) else {
         return;
     };
-    let extra_h = if query.is_empty() { sc_dpi(28) + sc_dpi(22) * HINTS.len() as i32 + sc_dpi(12) } else { 0 };
+    // 2 列可点击语法芯片卡片的高度
+    let hint_rows = HINTS.len().div_ceil(2) as i32;
+    let extra_h = if query.is_empty() {
+        sc_dpi(32) + sc_dpi(38) * hint_rows + sc_dpi(14)
+    } else {
+        0
+    };
     UI.with(|c| {
         if let Some(ui) = c.borrow_mut().as_mut() {
             let old_path = usize::try_from(ui.sel)
@@ -868,18 +1059,27 @@ fn show_results(query: String, items: Vec<SearchResult>, heads: [i32; 2], summar
                 .and_then(|i| ui.results.get(i))
                 .map(|r| r.path.clone());
             let old_sel = ui.sel;
+            ui.reset_position_pending = false;
+            let keep_position = keep_position && ui.query_text == query;
             ui.results = Rc::new(items);
             ui.heads = heads;
             ui.query_text = query;
             ui.summary = summary;
             ui.extra_h = extra_h;
             if keep_position {
-                ui.sel = reselect(old_path.as_deref(), old_sel, ui.results.iter().map(|r| r.path.as_str()));
+                ui.sel = if ui.query_text.is_empty() && old_sel < 0 {
+                    -1
+                } else {
+                    reselect(old_path.as_deref(), old_sel, ui.results.iter().map(|r| r.path.as_str()))
+                };
             } else {
                 ui.scroll_y = 0.0;
                 ui.target_y = 0.0;
-                // 空输入页和原型一样不预选，按方向键才开始选
-                ui.sel = if ui.results.is_empty() || ui.query_text.is_empty() { -1 } else { 0 };
+                ui.sel = if ui.results.is_empty() || ui.query_text.is_empty() {
+                    -1
+                } else {
+                    0
+                };
                 ui.hover = -1;
             }
         }
@@ -899,10 +1099,11 @@ fn show_results(query: String, items: Vec<SearchResult>, heads: [i32; 2], summar
     }
 }
 
-/// 按当前状态重新计算主体内容、横幅和状态栏，并重绘。
 fn refresh_view() {
     let Some((search, combo, list, banner_wnd, foot_wnd)) = UI.with(|c| {
-        c.borrow().as_ref().map(|u| (u.search_hwnd, u.combo, u.list, u.banner_wnd, u.foot_wnd))
+        c.borrow()
+            .as_ref()
+            .map(|u| (u.search_hwnd, u.combo, u.list, u.banner_wnd, u.foot_wnd))
     }) else {
         return;
     };
@@ -911,7 +1112,10 @@ fn refresh_view() {
         (Some(f), _) => f.clone(),
         (None, Some(d)) => format!("{d} 盘"),
         (None, None) => UI.with(|c| {
-            c.borrow().as_ref().map(|u| all_drives_label(&u.drives)).unwrap_or_default()
+            c.borrow()
+                .as_ref()
+                .map(|u| all_drives_label(&u.drives))
+                .unwrap_or_default()
         }),
     };
     let scope_is_all = folder.is_none() && drive.is_none();
@@ -955,7 +1159,6 @@ fn refresh_view() {
     }
 }
 
-/// 切换分类标签并重新搜索。
 fn set_category(category: Category) {
     UI.with(|c| {
         if let Some(ui) = c.borrow_mut().as_mut() {
@@ -966,16 +1169,20 @@ fn set_category(category: Category) {
     do_search();
 }
 
-/// 命中数变化后重排分类标签。
 fn update_tab_layout() {
-    if let Some(search) = UI.with(|c| c.borrow().as_ref().map(|u| u.search_hwnd)) {
+    if let Some((search, by_sys)) = UI.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|u| (u.search_hwnd, u.rounded_by_system))
+    }) {
         unsafe {
             let mut rc = RECT::default();
             let _ = GetClientRect(search, &mut rc);
-            let cw = UI.with(|c| c.borrow().as_ref().map_or(0, |u| u.combo_w));
-            let (m, ctl_h) = (sc_dpi(10), sc_dpi(28));
-            let y = sc_dpi(INPUT_H) + (sc_dpi(BAR_H) - ctl_h) / 2;
-            layout_tabs(rc.right - 2 * m - cw - sc_dpi(8), m, y, ctl_h, false);
+            let edge = if by_sys { 0 } else { 1 };
+            let pad = sc_dpi(14);
+            let tab_h = sc_dpi(26);
+            let y = edge + sc_dpi(INPUT_H) + (sc_dpi(BAR_H) - tab_h) / 2;
+            layout_tabs(rc.right - edge * 2 - pad * 2, edge + pad, y, tab_h, false);
         }
     }
 }
@@ -983,23 +1190,26 @@ fn update_tab_layout() {
 fn invalidate_tabs() {
     if let Some(cats) = UI.with(|c| c.borrow().as_ref().map(|u| u.cats.clone())) {
         for b in cats {
-            let _ = unsafe { InvalidateRect(Some(b), None, true) };
+            let _ = unsafe { InvalidateRect(Some(b), None, false) };
         }
     }
 }
 
-/// 响应横幅或空状态里的操作。
 fn run_act(act: Act) {
-    let Some((combo, failed)) = UI.with(|c| {
-        c.borrow().as_ref().map(|u| (u.combo, u.failed.iter().map(|f| f.letter).collect::<Vec<char>>()))
+    let Some((edit, combo, failed)) = UI.with(|c| {
+        c.borrow().as_ref().map(|u| {
+            (
+                u.edit,
+                u.combo,
+                u.failed.iter().map(|f| f.letter).collect::<Vec<char>>(),
+            )
+        })
     }) else {
         return;
     };
     match act {
         Act::SearchAllScopes => {
-            send(combo, CB_SETCURSEL, 0, 0);
-            update_combo_width();
-            do_search();
+            choose_scope(combo, 0);
         }
         Act::ClearCategory => set_category(Category::All),
         Act::RemovePreset => {
@@ -1015,35 +1225,35 @@ fn run_act(act: Act) {
         Act::CopyPath => {
             copy_selected(false);
         }
+        Act::FillSyntax(snippet) => {
+            set_text(edit, snippet);
+            let len = snippet.encode_utf16().count();
+            send(edit, EM_SETSEL, len, len as isize);
+            unsafe {
+                let _ = SetFocus(Some(edit));
+            }
+            do_search();
+        }
     }
 }
 
-/// 窗口隐藏时保存搜索词、范围和分类（跨重启记忆）。搜索词为空时保留原值；内容没有变化时不写盘。
+/// 窗口隐藏时保存搜索词、范围和分类。
+/// 删空搜索框后隐藏即清除 `last_query`，下次呼出直接进入空输入页。
 fn persist_last_query() {
-    let Some((edit, combo, category, ready)) = UI.with(|c| {
-        c.borrow().as_ref().map(|u| (u.edit, u.combo, u.category, u.index_ready))
+    let Some((edit, category, scope)) = UI.with(|c| {
+        c.borrow().as_ref().map(|u| (u.edit, u.category, u.wanted_scope.clone()))
     }) else {
         return;
     };
-    let q = get_text(edit);
-    let q = q.trim().to_string();
-    let (drive, folder) = selected_scope(combo);
-    let scope = scope_key(drive, folder.as_deref());
+    let q = get_text(edit).trim().to_string();
     let key = CATS.iter().find(|c| c.0 == category).map_or("", |c| c.2);
-    // 写盘失败时进程内的值已更新，下次隐藏会再试，这里不打断用户
     let _ = ss_config::update_settings(|s| {
-        if !q.is_empty() {
-            s.last_query = q;
-        }
-        // 索引就绪前范围下拉框还是空的，不能覆盖上次的范围
-        if ready {
-            s.last_scope = scope;
-        }
+        s.last_query = q;
+        s.last_scope = scope;
         s.last_category = key.to_string();
     });
 }
 
-/// 当前选中的结果：（路径，文件名）。
 fn selected_item() -> Option<(String, String)> {
     UI.with(|c| {
         let b = c.borrow();
@@ -1053,7 +1263,6 @@ fn selected_item() -> Option<(String, String)> {
     })
 }
 
-/// 在状态栏显示一条短提示。
 fn show_toast(text: String) {
     let Some(foot) = UI.with(|c| {
         c.borrow_mut().as_mut().map(|u| {
@@ -1069,12 +1278,11 @@ fn show_toast(text: String) {
     }
 }
 
-/// 把操作失败告诉用户。路径已不存在时同时把这一行标为失效。
 fn report_action_error(path: &str, e: ss_shell::ActionError) {
     if matches!(e, ss_shell::ActionError::NotFound(_)) {
         let list = UI.with(|c| {
             c.borrow_mut().as_mut().map(|u| {
-                put_meta(&mut u.metas, path.to_string(), Rc::new(RowMeta::Gone));
+                u.metas.insert(path.to_string(), Rc::new(RowMeta::Gone));
                 u.list
             })
         });
@@ -1087,7 +1295,6 @@ fn report_action_error(path: &str, e: ss_shell::ActionError) {
     }
 }
 
-/// 默认定位；Ctrl+双击或底部“打开”操作直接打开。成功后隐藏窗口。
 fn activate_selected(open_directly: bool) {
     let Some((search, list)) = UI.with(|c| c.borrow().as_ref().map(|u| (u.search_hwnd, u.list))) else {
         return;
@@ -1106,7 +1313,6 @@ fn activate_selected(open_directly: bool) {
     }
 }
 
-/// Ctrl+C 复制路径，Ctrl+Shift+C 复制文件名。
 fn copy_selected(name_only: bool) -> bool {
     let Some(search) = UI.with(|c| c.borrow().as_ref().map(|u| u.search_hwnd)) else {
         return false;
@@ -1127,16 +1333,31 @@ fn copy_selected(name_only: bool) -> bool {
     true
 }
 
-/// 在屏幕坐标处弹出选中项的系统右键菜单。
+fn set_in_menu(v: bool) {
+    UI.with(|c| {
+        if let Some(u) = c.borrow_mut().as_mut() {
+            u.in_menu = v;
+        }
+    });
+}
+
 fn context_menu_at(x: i32, y: i32) {
-    let Some(search) = UI.with(|c| c.borrow().as_ref().map(|u| u.search_hwnd)) else {
+    let Some((search, edit)) = UI.with(|c| c.borrow().as_ref().map(|u| (u.search_hwnd, u.edit))) else {
         return;
     };
     let Some((path, _)) = selected_item() else {
         return;
     };
-    if let Err(e) = ss_shell::show_context_menu(search, &path, x, y) {
+    set_in_menu(true);
+    let res = ss_shell::show_context_menu(search, &path, x, y);
+    set_in_menu(false);
+    if let Err(e) = res {
         report_action_error(&path, e);
+    }
+    unsafe {
+        if IsWindowVisible(search).as_bool() {
+            let _ = SetFocus(Some(edit));
+        }
     }
 }
 
@@ -1144,14 +1365,6 @@ fn key_down(vk: u16) -> bool {
     unsafe { GetKeyState(vk as i32) < 0 }
 }
 
-fn put_meta(metas: &mut Vec<(String, Rc<RowMeta>)>, path: String, m: Rc<RowMeta>) {
-    match metas.iter_mut().find(|(p, _)| *p == path) {
-        Some(entry) => entry.1 = m,
-        None => metas.push((path, m)),
-    }
-}
-
-/// 把读取线程的结果放进缓存。
 fn absorb_meta() {
     let results = meta::take_results();
     let list = UI.with(|c| {
@@ -1160,7 +1373,7 @@ fn absorb_meta() {
                 u.metas.clear();
             }
             for (path, m) in results {
-                put_meta(&mut u.metas, path, Rc::new(m));
+                u.metas.insert(path, Rc::new(m));
             }
             u.list
         })
@@ -1170,8 +1383,10 @@ fn absorb_meta() {
     }
 }
 
-/// 隐藏搜索窗的统一出口（Esc / 关闭 / 热键切换）：记住查询词、停动画、归还绘图后备缓冲。
 unsafe fn hide_window(search: HWND, list: HWND) {
+    if !IsWindowVisible(search).as_bool() {
+        return;
+    }
     persist_last_query();
     stop_anim(list);
     let _ = ShowWindow(search, SW_HIDE);
@@ -1208,7 +1423,6 @@ pub fn pretranslate(msg: &MSG) -> bool {
     let Some((search, edit, list)) = handles() else {
         return false;
     };
-    // 滚轮：按鼠标位置命中列表则转发给列表（实现"悬停即可滚"，不依赖焦点/系统设置）
     if msg.message == WM_MOUSEWHEEL {
         let under = unsafe { WindowFromPoint(msg.pt) };
         if under == list {
@@ -1222,12 +1436,10 @@ pub fn pretranslate(msg: &MSG) -> bool {
     if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
         return false;
     }
-    // 搜索框始终持焦：方向键在此控制列表选中，回车/Esc 全局处理
     if msg.hwnd != edit && msg.hwnd != list {
         return false;
     }
     if msg.message == WM_SYSKEYDOWN {
-        // Alt+1…8 切换分类
         let digit = (msg.wParam.0 as u32).wrapping_sub(u32::from(b'1')) as usize;
         if let Some(cat) = CATS.get(digit) {
             set_category(cat.0);
@@ -1247,10 +1459,14 @@ pub fn pretranslate(msg: &MSG) -> bool {
         return true;
     }
     if vk == VK_C.0 && key_down(VK_CONTROL.0) {
-        // 输入框只选中了部分文字时，让它复制这部分文字
         let mut start = 0u32;
         let mut end = 0u32;
-        send(edit, EM_GETSEL, &mut start as *mut u32 as usize, &mut end as *mut u32 as isize);
+        send(
+            edit,
+            EM_GETSEL,
+            &mut start as *mut u32 as usize,
+            &mut end as *mut u32 as isize,
+        );
         let len = send(edit, WM_GETTEXTLENGTH, 0, 0) as u32;
         if is_partial_selection(start, end, len) {
             return false;
@@ -1281,19 +1497,21 @@ pub fn pretranslate(msg: &MSG) -> bool {
     true
 }
 
-// ---- 分类标签 / 范围按钮 ----
+// ---- 分类标签 / 范围按钮 / 设置按钮 ----
 
-/// 分类标签的宽度：文字、命中数和内边距。
 fn tab_width(cat: Category, label: &str) -> i32 {
     let (font_ui, font_small, count) = UI
         .with(|c| {
             c.borrow().as_ref().map(|u| {
-                let count = (!u.query_text.is_empty() && u.index_ready).then(|| compact(u.counts.get(cat)));
+                let count =
+                    (!u.query_text.is_empty() && u.index_ready).then(|| compact(u.counts.get(cat)));
                 (u.font_ui, u.font_path, count)
             })
         })
         .unwrap_or((HFONT(std::ptr::null_mut()), HFONT(std::ptr::null_mut()), None));
-    let n = count.as_deref().map_or(0, |n| sc_dpi(4) + measure_text(font_small, n));
+    let n = count
+        .as_deref()
+        .map_or(0, |n| sc_dpi(4) + measure_text(font_small, n));
     measure_text(font_ui, label) + n + sc_dpi(20)
 }
 
@@ -1303,12 +1521,12 @@ unsafe fn draw_cat_button(dis: &DRAWITEMSTRUCT) {
     let cat = CATS.get(idx).map(|c| c.0).unwrap_or(Category::All);
     let label = CATS.get(idx).map(|c| c.1).unwrap_or("");
     let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
-    // 兜底空 HFONT（UI 未初始化时 DC 用默认字体退化绘制），避免 panic=abort 下裸 unwrap 拉死进程
     let null_font = HFONT(std::ptr::null_mut());
     let (active, font_ui, font_small, count) = UI
         .with(|c| {
             c.borrow().as_ref().map(|u| {
-                let count = (!u.query_text.is_empty() && u.index_ready).then(|| compact(u.counts.get(cat)));
+                let count =
+                    (!u.query_text.is_empty() && u.index_ready).then(|| compact(u.counts.get(cat)));
                 (u.category == cat, u.font_ui, u.font_path, count)
             })
         })
@@ -1316,30 +1534,41 @@ unsafe fn draw_cat_button(dis: &DRAWITEMSTRUCT) {
     let radius = sc_dpi(RADIUS);
     let gap = sc_dpi(4);
     paint::buffered(dis.hDC, dis.rcItem, |hdc, rc| unsafe {
-        FillRect(hdc, &rc, theme::solid_brush(t.alt_bg));
+        paint::fill_rect(hdc, rc, t.shell_bg);
         if active {
-            paint::round_rect(hdc, rc, radius, t.accent, None, t.alt_bg);
+            paint::round_rect(hdc, rc, radius, t.accent, None, t.shell_bg);
         } else if pressed {
-            paint::round_rect(hdc, rc, radius, t.sel_bg, None, t.alt_bg);
+            paint::round_rect(hdc, rc, radius, t.alt_bg, None, t.shell_bg);
         }
-        let fg = if active { t.accent_fg } else { t.fg };
-        // 文字 + 命中数整体居中；放不下时只画文字
-        let lw = measure_text(font_ui, label);
+        let fg = if active { t.accent_fg } else { t.path_fg };
+        let lw = measure_in(hdc, font_ui, label);
         let avail = rc.right - rc.left;
         let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        let count = count.as_deref().filter(|n| lw + gap + measure_text(font_small, n) <= avail - gap);
-        let cw = count.map_or(0, |n| gap + measure_text(font_small, n));
+        let count = count
+            .as_deref()
+            .filter(|n| lw + gap + measure_in(hdc, font_small, n) <= avail - gap);
+        let cw = count.map_or(0, |n| gap + measure_in(hdc, font_small, n));
         let start = rc.left + (avail - lw - cw) / 2;
-        let mut lr = RECT { left: start, top: rc.top, right: rc.right, bottom: rc.bottom };
+        let mut lr = RECT {
+            left: start,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        };
         draw_text(hdc, label, &mut lr, fg, font_ui, flags);
         if let Some(n) = count {
-            let mut nr = RECT { left: start + lw + gap, top: rc.top, right: rc.right, bottom: rc.bottom };
-            draw_text(hdc, n, &mut nr, if active { fg } else { t.path_fg }, font_small, flags);
+            let mut nr = RECT {
+                left: start + lw + gap,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            let nfg = if active { t.sel_bg } else { t.path_fg };
+            draw_text(hdc, n, &mut nr, nfg, font_small, flags);
         }
     });
 }
 
-/// 范围下拉框当前选中项的文字。
 fn combo_text(combo: HWND, index: isize) -> String {
     if index < 0 {
         return String::new();
@@ -1357,26 +1586,79 @@ unsafe fn draw_scope_button(dis: &DRAWITEMSTRUCT) {
     let t = theme::current();
     let null_font = HFONT(std::ptr::null_mut());
     let (combo, font_ui, font_chevron) = UI
-        .with(|c| c.borrow().as_ref().map(|u| (Some(u.combo), u.font_ui, u.font_chevron)))
+        .with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|u| (Some(u.combo), u.font_ui, u.font_chevron))
+        })
         .unwrap_or((None, null_font, null_font));
-    let label = combo.map_or(String::new(), |h| combo_text(h, send(h, CB_GETCURSEL, 0, 0)));
+    let label = combo.map_or(String::new(), |h| {
+        combo_text(h, send(h, CB_GETCURSEL, 0, 0))
+    });
     let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
     let radius = sc_dpi(RADIUS);
-    let (pad, chev_w) = (sc_dpi(10), sc_dpi(14));
+    let (pad, chev_w) = (sc_dpi(9), sc_dpi(12));
     paint::buffered(dis.hDC, dis.rcItem, |hdc, rc| unsafe {
-        FillRect(hdc, &rc, theme::solid_brush(t.alt_bg));
-        let fill = if pressed { t.sel_bg } else { t.bg };
-        paint::round_rect(hdc, rc, radius, fill, Some(t.border), t.alt_bg);
-        let mut tr = RECT { left: rc.left + pad, top: rc.top, right: rc.right - pad - chev_w, bottom: rc.bottom };
-        draw_text(hdc, &label, &mut tr, t.fg, font_ui, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_PATH_ELLIPSIS);
-        let mut cr = RECT { left: rc.right - pad - chev_w, top: rc.top, right: rc.right - pad, bottom: rc.bottom };
-        draw_text(hdc, "\u{E70D}", &mut cr, t.path_fg, font_chevron, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        paint::fill_rect(hdc, rc, t.bg);
+        let fill = if pressed { t.sel_bg } else { t.shell_bg };
+        paint::round_rect(hdc, rc, radius, fill, Some(t.border), t.bg);
+        let mut tr = RECT {
+            left: rc.left + pad,
+            top: rc.top,
+            right: rc.right - pad - chev_w,
+            bottom: rc.bottom,
+        };
+        draw_text(
+            hdc,
+            &label,
+            &mut tr,
+            t.fg,
+            font_ui,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+        );
+        let mut cr = RECT {
+            left: rc.right - pad - chev_w,
+            top: rc.top,
+            right: rc.right - pad,
+            bottom: rc.bottom,
+        };
+        draw_text(
+            hdc,
+            "\u{E70D}",
+            &mut cr,
+            t.path_fg,
+            font_chevron,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
     });
 }
 
-/// 点击范围按钮：弹出系统菜单选择范围。
+unsafe fn draw_settings_button(dis: &DRAWITEMSTRUCT) {
+    let t = theme::current();
+    let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
+    let icon = UI
+        .with(|c| c.borrow().as_ref().map(|u| u.font_icon))
+        .unwrap_or(HFONT(std::ptr::null_mut()));
+    paint::buffered(dis.hDC, dis.rcItem, |hdc, rc| unsafe {
+        paint::fill_rect(hdc, rc, t.bg);
+        let fill = if pressed { t.sel_bg } else { t.shell_bg };
+        paint::round_rect(hdc, rc, sc_dpi(RADIUS), fill, Some(t.border), t.bg);
+        let mut r = rc;
+        draw_text(
+            hdc,
+            "\u{E713}",
+            &mut r,
+            if pressed { t.accent } else { t.path_fg },
+            icon,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    });
+}
+
 unsafe fn open_scope_menu(owner: HWND) {
-    let Some((combo, button)) = UI.with(|c| c.borrow().as_ref().map(|u| (u.combo, u.scope_btn))) else {
+    let Some((combo, button, edit)) =
+        UI.with(|c| c.borrow().as_ref().map(|u| (u.combo, u.scope_btn, u.edit)))
+    else {
         return;
     };
     let Ok(menu) = CreatePopupMenu() else {
@@ -1385,17 +1667,32 @@ unsafe fn open_scope_menu(owner: HWND) {
     let current = send(combo, CB_GETCURSEL, 0, 0);
     for i in 0..send(combo, CB_GETCOUNT, 0, 0) {
         let text = crate::wide(&combo_text(combo, i));
-        let flags = if i == current { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let flags = if i == current {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
         let _ = AppendMenuW(menu, flags, (i + 1) as usize, PCWSTR(text.as_ptr()));
     }
     let mut r = RECT::default();
     let _ = GetWindowRect(button, &mut r);
-    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, r.right, r.bottom + sc_dpi(2), Some(0), owner, None);
+    set_in_menu(true);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTALIGN,
+        r.right,
+        r.bottom + sc_dpi(4),
+        Some(0),
+        owner,
+        None,
+    );
+    set_in_menu(false);
     let _ = DestroyMenu(menu);
-    if cmd.0 > 0 && (cmd.0 as isize - 1) != current {
-        send(combo, CB_SETCURSEL, (cmd.0 - 1) as usize, 0);
-        update_combo_width();
-        do_search();
+    if cmd.0 > 0 {
+        choose_scope(combo, (cmd.0 - 1) as usize);
+    }
+    if IsWindowVisible(owner).as_bool() {
+        let _ = SetFocus(Some(edit));
     }
 }
 
@@ -1413,10 +1710,14 @@ fn geometry(list: HWND) -> ListGeometry {
                 item_h: u.item_h,
                 view_h,
                 extra_h: u.extra_h,
-                header_h: if u.query_text.is_empty() { u.dpi * 28 / 96 } else { 0 },
+                header_h: if u.query_text.is_empty() {
+                    u.dpi * 28 / 96
+                } else {
+                    0
+                },
                 heads: u.heads,
             })
-            .unwrap_or(ListGeometry::plain(0, 46, view_h))
+            .unwrap_or(ListGeometry::plain(0, ITEM_H, view_h))
     })
 }
 
@@ -1445,7 +1746,6 @@ fn start_anim(list: HWND) {
 fn set_target(list: HWND, y: f32) {
     let max_scroll = geometry(list).max_scroll();
     if max_scroll <= 0.0 {
-        // 内容不足一屏：直接归零，不空转定时器
         UI.with(|c| {
             if let Some(u) = c.borrow_mut().as_mut() {
                 u.target_y = 0.0;
@@ -1490,7 +1790,6 @@ fn stop_anim(list: HWND) {
     }
 }
 
-/// 设置选中项（钳到范围），滚动到可见并重绘。
 fn set_sel(list: HWND, idx: i32) {
     let count = geometry(list).count;
     if count == 0 {
@@ -1516,9 +1815,17 @@ fn ensure_visible(list: HWND, idx: i32) {
     }
 }
 
-/// 画文件名，命中部分带圆角底色。放不下时最后一段以省略号结尾。
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_name(hdc: HDC, r: &SearchResult, suffix: &str, rect: RECT, fg: u32, font: HFONT, mark: u32, row_bg: u32) {
+unsafe fn draw_name(
+    hdc: HDC,
+    r: &SearchResult,
+    suffix: &str,
+    rect: RECT,
+    fg: u32,
+    font: HFONT,
+    mark: u32,
+    row_bg: u32,
+) {
     let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     let mut x = rect.left;
     let segments = highlight_segments(&r.name, &r.match_ranges);
@@ -1530,13 +1837,23 @@ unsafe fn draw_name(hdc: HDC, r: &SearchResult, suffix: &str, rect: RECT, fg: u3
         if x >= rect.right {
             break;
         }
-        let w = measure_text(font, text);
-        let mut sr = RECT { left: x, top: rect.top, right: (x + w).min(rect.right), bottom: rect.bottom };
+        let w = measure_in(hdc, font, text);
+        let mut sr = RECT {
+            left: x,
+            top: rect.top,
+            right: (x + w).min(rect.right),
+            bottom: rect.bottom,
+        };
         if *hit {
-            let h = sc_dpi(18);
+            let h = sc_dpi(19);
             let top = rect.top + (rect.bottom - rect.top - h) / 2;
-            let bg = RECT { left: sr.left, top, right: sr.right, bottom: top + h };
-            paint::round_rect(hdc, bg, sc_dpi(3), mark, None, row_bg);
+            let bg = RECT {
+                left: (sr.left - 1).max(rect.left),
+                top,
+                right: (sr.right + 1).min(rect.right),
+                bottom: top + h,
+            };
+            paint::round_rect(hdc, bg, sc_dpi(4), mark, None, row_bg);
         }
         draw_text(hdc, text, &mut sr, fg, font, flags);
         x += w;
@@ -1544,53 +1861,148 @@ unsafe fn draw_name(hdc: HDC, r: &SearchResult, suffix: &str, rect: RECT, fg: u3
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_one(hdc: HDC, rect: RECT, r: &SearchResult, row_meta: Option<&RowMeta>, selected: bool, hover: bool, t: &Theme, fname: HFONT, fpath: HFONT) {
+unsafe fn draw_one(
+    hdc: HDC,
+    rect: RECT,
+    r: &SearchResult,
+    row_meta: Option<&RowMeta>,
+    selected: bool,
+    hover: bool,
+    t: &Theme,
+    fname: HFONT,
+    fpath: HFONT,
+    fmono: HFONT,
+) {
+    let inset = sc_dpi(8);
+    let band = RECT {
+        left: rect.left + inset,
+        top: rect.top + sc_dpi(2),
+        right: rect.right - inset,
+        bottom: rect.bottom - sc_dpi(2),
+    };
     let row_bg = if selected {
         t.sel_bg
     } else if hover {
-        t.alt_bg
+        t.hover_bg
     } else {
         t.bg
     };
     if row_bg != t.bg {
-        let inset = sc_dpi(6);
-        let band = RECT { left: rect.left + inset, top: rect.top + 1, right: rect.right - inset, bottom: rect.bottom - 1 };
-        paint::round_rect(hdc, band, sc_dpi(RADIUS), row_bg, None, t.bg);
+        paint::round_rect(hdc, band, sc_dpi(8), row_bg, None, t.bg);
     }
-    let pad = sc_dpi(14);
-    let gap = sc_dpi(10);
-    let icon = sc_dpi(18);
-    let icy = rect.top + (rect.bottom - rect.top - icon) / 2;
-    if let Some(hicon) = icons::icon_for(&r.name, r.is_dir) {
-        let _ = DrawIconEx(hdc, rect.left + pad, icy, hicon, icon, icon, 0, None, DI_NORMAL);
-    }
-    let tx = rect.left + pad + icon + gap;
-    let gone = matches!(row_meta, Some(RowMeta::Gone));
-    let right = if matches!(row_meta, Some(RowMeta::Info { .. })) {
-        rect.right - sc_dpi(112)
-    } else {
-        rect.right - pad
+
+    // 左侧 28×28 圆角图标托盘
+    let tray_s = sc_dpi(28);
+    let tray_x = band.left + sc_dpi(10);
+    let tray_y = band.top + (band.bottom - band.top - tray_s) / 2;
+    let tray_rc = RECT {
+        left: tray_x,
+        top: tray_y,
+        right: tray_x + tray_s,
+        bottom: tray_y + tray_s,
     };
-    let mid = rect.top + (rect.bottom - rect.top) / 2;
+    let tray_bg = if selected { t.bg } else { t.shell_bg };
+    paint::round_rect(hdc, tray_rc, sc_dpi(6), tray_bg, None, row_bg);
+
+    let icon = sc_dpi(16);
+    let icx = tray_x + (tray_s - icon) / 2;
+    let icy = tray_y + (tray_s - icon) / 2;
+    if let Some(hicon) = icons::icon_for(&r.name, r.is_dir) {
+        let _ = DrawIconEx(hdc, icx, icy, hicon, icon, icon, 0, None, DI_NORMAL);
+    }
+
+    let tx = tray_rc.right + sc_dpi(10);
+    let gone = matches!(row_meta, Some(RowMeta::Gone));
+    let mut right = band.right - sc_dpi(12);
+    let mid = band.top + (band.bottom - band.top) / 2;
+
     if let Some(RowMeta::Info { size, modified }) = row_meta {
+        let meta_w = sc_dpi(94);
+        let col = right - meta_w;
         let flags = DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        let col = rect.right - sc_dpi(108);
-        let edge = rect.right - pad;
         if size.is_empty() {
-            let mut tr = RECT { left: col, top: rect.top, right: edge, bottom: rect.bottom };
+            let mut tr = RECT {
+                left: col,
+                top: band.top,
+                right,
+                bottom: band.bottom,
+            };
             draw_text(hdc, modified, &mut tr, t.path_fg, fpath, flags);
         } else {
-            let mut tr = RECT { left: col, top: rect.top + sc_dpi(3), right: edge, bottom: mid + sc_dpi(1) };
-            draw_text(hdc, size, &mut tr, t.path_fg, fpath, flags);
-            let mut tr = RECT { left: col, top: mid - sc_dpi(1), right: edge, bottom: rect.bottom - sc_dpi(3) };
+            let mut tr = RECT {
+                left: col,
+                top: band.top + sc_dpi(4),
+                right,
+                bottom: mid + sc_dpi(1),
+            };
+            draw_text(hdc, size, &mut tr, t.fg, fmono, flags);
+            let mut tr = RECT {
+                left: col,
+                top: mid - sc_dpi(1),
+                right,
+                bottom: band.bottom - sc_dpi(4),
+            };
             draw_text(hdc, modified, &mut tr, t.path_fg, fpath, flags);
         }
+        right = col - sc_dpi(10);
     }
-    let name_rect = RECT { left: tx, top: rect.top + sc_dpi(3), right, bottom: mid + sc_dpi(2) };
+
+    // 方案 B 标志性细节：选中行右侧显示克制的 `↵ 定位` 徽章
+    if selected && !gone && right - tx > sc_dpi(220) {
+        let badge_txt = "↵ 定位";
+        let bw = measure_in(hdc, fmono, badge_txt) + sc_dpi(12);
+        let bh = sc_dpi(20);
+        let by = band.top + (band.bottom - band.top - bh) / 2;
+        let brc = RECT {
+            left: right - bw,
+            top: by,
+            right,
+            bottom: by + bh,
+        };
+        paint::round_rect(hdc, brc, sc_dpi(5), t.bg, Some(t.border), row_bg);
+        let mut br = brc;
+        draw_text(
+            hdc,
+            badge_txt,
+            &mut br,
+            t.accent,
+            fmono,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        right = brc.left - sc_dpi(10);
+    }
+
+    let name_rect = RECT {
+        left: tx,
+        top: band.top + sc_dpi(4),
+        right,
+        bottom: mid + sc_dpi(2),
+    };
     let name_fg = if gone { t.path_fg } else { t.fg };
-    draw_name(hdc, r, if gone { "（已不存在）" } else { "" }, name_rect, name_fg, fname, t.mark, row_bg);
-    let mut path_rect = RECT { left: tx, top: mid - sc_dpi(1), right, bottom: rect.bottom - sc_dpi(3) };
-    draw_text(hdc, parent_of(&r.path), &mut path_rect, t.path_fg, fpath, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_PATH_ELLIPSIS);
+    draw_name(
+        hdc,
+        r,
+        if gone { "（已不存在）" } else { "" },
+        name_rect,
+        name_fg,
+        fname,
+        t.mark,
+        row_bg,
+    );
+    let mut path_rect = RECT {
+        left: tx,
+        top: mid,
+        right,
+        bottom: band.bottom - sc_dpi(4),
+    };
+    draw_text(
+        hdc,
+        parent_of(&r.path),
+        &mut path_rect,
+        t.path_fg,
+        fpath,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+    );
 }
 
 unsafe fn paint_list(list: HWND) {
@@ -1601,14 +2013,34 @@ unsafe fn paint_list(list: HWND) {
     let t = theme::current();
     let g = geometry(list);
     let null_font = HFONT(std::ptr::null_mut());
-    let (scroll_y, sel, hover, fname, fpath, ftitle, view_body) = UI.with(|c| {
+    let (scroll_y, sel, hover, fname, fpath, fmono, ftitle, view_body) = UI.with(|c| {
         c.borrow()
             .as_ref()
-            .map(|u| (u.scroll_y, u.sel, u.hover, u.font_ui, u.font_path, u.font_title, u.view_body))
-            .unwrap_or((0.0, -1, -1, null_font, null_font, null_font, Body::Home))
+            .map(|u| {
+                (
+                    u.scroll_y,
+                    u.sel,
+                    u.hover,
+                    u.font_name,
+                    u.font_path,
+                    u.font_mono,
+                    u.font_title,
+                    u.view_body,
+                )
+            })
+            .unwrap_or((
+                0.0,
+                -1,
+                -1,
+                null_font,
+                null_font,
+                null_font,
+                null_font,
+                Body::Home,
+            ))
     });
     paint::buffered(hdc, rc, |mem, lrc| unsafe {
-        FillRect(mem, &lrc, theme::solid_brush(t.bg));
+        paint::fill_rect(mem, lrc, t.bg);
         SetBkMode(mem, TRANSPARENT);
         if let Some(hits) = paint_message(mem, lrc, view_body, &t, ftitle, fpath) {
             UI.with(|c| {
@@ -1618,11 +2050,7 @@ unsafe fn paint_list(list: HWND) {
             });
             return;
         }
-        UI.with(|c| {
-            if let Some(u) = c.borrow_mut().as_mut() {
-                u.list_hits.clear();
-            }
-        });
+        let mut list_hits: Vec<(RECT, Act)> = Vec::new();
         let Some(results) = UI.with(|c| c.borrow().as_ref().map(|u| u.results.clone())) else {
             return;
         };
@@ -1631,17 +2059,33 @@ unsafe fn paint_list(list: HWND) {
         if let Some((first, last)) = g.visible(scroll_y) {
             for i in first..=last {
                 let y = g.row_top(i) - sy;
-                let item_rect = RECT { left: 0, top: y, right: lrc.right, bottom: y + g.item_h };
+                let item_rect = RECT {
+                    left: 0,
+                    top: y,
+                    right: lrc.right,
+                    bottom: y + g.item_h,
+                };
                 if let Some(r) = results.get(i as usize) {
                     let row_meta = UI.with(|c| {
-                        c.borrow().as_ref().and_then(|u| {
-                            u.metas.iter().find(|(p, _)| *p == r.path).map(|(_, m)| m.clone())
-                        })
+                        c.borrow()
+                            .as_ref()
+                            .and_then(|u| u.metas.get(&r.path).cloned())
                     });
                     if row_meta.is_none() {
                         missing.push(r.path.clone());
                     }
-                    draw_one(mem, item_rect, r, row_meta.as_deref(), i == sel, i == hover, &t, fname, fpath);
+                    draw_one(
+                        mem,
+                        item_rect,
+                        r,
+                        row_meta.as_deref(),
+                        i == sel,
+                        i == hover,
+                        &t,
+                        fname,
+                        fpath,
+                        fmono,
+                    );
                 }
             }
         }
@@ -1652,40 +2096,62 @@ unsafe fn paint_list(list: HWND) {
                     paint_group_title(mem, lrc, top, g.header_h, title, &t, fpath);
                 }
             }
-            paint_hints(mem, lrc, g.row_top(g.count) - sy, &t, fpath);
+            paint_hints(
+                mem,
+                lrc,
+                g.row_top(g.count) - sy,
+                &t,
+                fpath,
+                fmono,
+                &mut list_hits,
+            );
         }
+        UI.with(|c| {
+            if let Some(u) = c.borrow_mut().as_mut() {
+                u.list_hits = list_hits;
+            }
+        });
         if let Some((top, h)) = scroll_thumb(g.total(), g.view_h, scroll_y, sc_dpi(28)) {
             let w = sc_dpi(5);
             let x = lrc.right - w - sc_dpi(3);
-            let thumb = RECT { left: x, top: top + sc_dpi(2), right: x + w, bottom: top + h - sc_dpi(2) };
+            let thumb = RECT {
+                left: x,
+                top: top + sc_dpi(2),
+                right: x + w,
+                bottom: top + h - sc_dpi(2),
+            };
             paint::round_rect(mem, thumb, w, t.thumb, None, t.bg);
         }
-        if !missing.is_empty() {
-            UI.with(|c| {
-                if let Some(u) = c.borrow_mut().as_mut() {
-                    let loading = Rc::new(RowMeta::Loading);
-                    for p in &missing {
-                        put_meta(&mut u.metas, p.clone(), loading.clone());
-                    }
-                }
-            });
-            meta::request(missing);
-        }
+        meta::request(missing);
     });
     let _ = EndPaint(list, &ps);
 }
 
-/// 列表区域的提示文字（索引中、范围失效、无结果）。不是这些状态时返回 `None`。
-/// 返回的是可点击按钮的区域。
-unsafe fn paint_message(hdc: HDC, rc: RECT, view: Body, t: &Theme, ftitle: HFONT, fsub: HFONT) -> Option<Vec<(RECT, Act)>> {
+unsafe fn paint_message(
+    hdc: HDC,
+    rc: RECT,
+    view: Body,
+    t: &Theme,
+    ftitle: HFONT,
+    fsub: HFONT,
+) -> Option<Vec<(RECT, Act)>> {
     let query = UI.with(|c| c.borrow().as_ref().map(|u| u.query_text.clone()).unwrap_or_default());
     let (title, sub, actions): (String, &str, Vec<(&str, Act)>) = match view {
         Body::Home | Body::Results => return None,
-        Body::Indexing => ("索引建立中".to_string(), "完成后会自动显示结果。", Vec::new()),
-        Body::ScopeInvalid => {
-            ("无法搜索这个文件夹".to_string(), "它可能已被删除或改名。", Vec::new())
-        }
-        Body::NoResults { offer_all_scopes, offer_clear_category } => {
+        Body::Indexing => (
+            "索引建立中".to_string(),
+            "已就绪的盘会自动开放搜索，请稍候。",
+            Vec::new(),
+        ),
+        Body::ScopeInvalid => (
+            "无法搜索这个文件夹".to_string(),
+            "它可能已被删除或改名。",
+            Vec::new(),
+        ),
+        Body::NoResults {
+            offer_all_scopes,
+            offer_clear_category,
+        } => {
             let mut acts = Vec::new();
             if offer_all_scopes {
                 acts.push(("搜索全部盘", Act::SearchAllScopes));
@@ -1693,66 +2159,145 @@ unsafe fn paint_message(hdc: HDC, rc: RECT, view: Body, t: &Theme, ftitle: HFONT
             if offer_clear_category {
                 acts.push(("清除分类", Act::ClearCategory));
             }
-            (format!("没有找到“{query}”"), "可以换个关键字，或扩大搜索范围。", acts)
+            (
+                format!("没有找到“{query}”"),
+                "试试缩短关键字，或扩大搜索范围。",
+                acts,
+            )
         }
     };
     let flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-    let top = rc.top + sc_dpi(56);
-    let side = sc_dpi(22);
-    let mut r = RECT { left: rc.left + side, top, right: rc.right - side, bottom: top + sc_dpi(26) };
+    let top = rc.top + sc_dpi(60);
+    let side = sc_dpi(24);
+    let mut r = RECT {
+        left: rc.left + side,
+        top,
+        right: rc.right - side,
+        bottom: top + sc_dpi(26),
+    };
     draw_text(hdc, &title, &mut r, t.fg, ftitle, flags);
-    let mut r = RECT { left: rc.left + side, top: top + sc_dpi(28), right: rc.right - side, bottom: top + sc_dpi(50) };
+    let mut r = RECT {
+        left: rc.left + side,
+        top: top + sc_dpi(30),
+        right: rc.right - side,
+        bottom: top + sc_dpi(52),
+    };
     draw_text(hdc, sub, &mut r, t.path_fg, fsub, flags);
 
     let gap = sc_dpi(8);
-    let pad = sc_dpi(14);
-    let widths: Vec<i32> = actions.iter().map(|(l, _)| measure_text(fsub, l) + pad * 2).collect();
+    let pad = sc_dpi(16);
+    let widths: Vec<i32> = actions
+        .iter()
+        .map(|(l, _)| measure_in(hdc, fsub, l) + pad * 2)
+        .collect();
     let total: i32 = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1).max(0);
     let mut x = (rc.right - rc.left - total) / 2;
-    let y = top + sc_dpi(64);
+    let y = top + sc_dpi(68);
     let mut hits = Vec::new();
-    for (i, ((label, act), w)) in actions.iter().zip(&widths).enumerate() {
-        let b = RECT { left: x, top: y, right: x + w, bottom: y + sc_dpi(28) };
+    for (i, ((label, act), w)) in actions.into_iter().zip(&widths).enumerate() {
+        let b = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + sc_dpi(30),
+        };
         let primary = i == 0;
         let radius = sc_dpi(RADIUS);
         if primary {
             paint::round_rect(hdc, b, radius, t.accent, None, t.bg);
         } else {
-            paint::round_rect(hdc, b, radius, t.bg, Some(t.border), t.bg);
+            paint::round_rect(hdc, b, radius, t.shell_bg, Some(t.border), t.bg);
         }
         let mut lr = b;
-        draw_text(hdc, label, &mut lr, if primary { t.accent_fg } else { t.fg }, fsub, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        hits.push((b, *act));
+        draw_text(
+            hdc,
+            label,
+            &mut lr,
+            if primary { t.accent_fg } else { t.fg },
+            fsub,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        hits.push((b, act));
         x += w + gap;
     }
     Some(hits)
 }
 
-unsafe fn paint_group_title(hdc: HDC, rc: RECT, top: i32, h: i32, title: &str, t: &Theme, font: HFONT) {
-    let mut r = RECT { left: rc.left + sc_dpi(14), top: top + sc_dpi(6), right: rc.right - sc_dpi(14), bottom: top + h };
-    draw_text(hdc, title, &mut r, t.path_fg, font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+unsafe fn paint_group_title(
+    hdc: HDC,
+    rc: RECT,
+    top: i32,
+    h: i32,
+    title: &str,
+    t: &Theme,
+    font: HFONT,
+) {
+    let mut r = RECT {
+        left: rc.left + sc_dpi(16),
+        top: top + sc_dpi(6),
+        right: rc.right - sc_dpi(16),
+        bottom: top + h,
+    };
+    draw_text(
+        hdc,
+        title,
+        &mut r,
+        t.path_fg,
+        font,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
 }
 
-/// 空输入页底部的语法提示。
-unsafe fn paint_hints(hdc: HDC, rc: RECT, top: i32, t: &Theme, font: HFONT) {
-    let title_h = sc_dpi(28);
-    paint_group_title(hdc, rc, top, title_h, "搜索语法", t, font);
-    let line = sc_dpi(22);
-    let left = rc.left + sc_dpi(14);
-    let right = rc.right - sc_dpi(14);
+/// 空输入页底部可点击的 2 列语法芯片卡片。
+unsafe fn paint_hints(
+    hdc: HDC,
+    rc: RECT,
+    top: i32,
+    t: &Theme,
+    font: HFONT,
+    fmono: HFONT,
+    hits: &mut Vec<(RECT, Act)>,
+) {
+    let title_h = sc_dpi(30);
+    paint_group_title(hdc, rc, top, title_h, "搜索语法（点击一键填入）", t, font);
+    let pad = sc_dpi(14);
+    let gap = sc_dpi(8);
+    let card_h = sc_dpi(32);
+    let row_step = sc_dpi(38);
+    let col_w = ((rc.right - rc.left - pad * 2 - gap) / 2).max(sc_dpi(140));
     let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-    let code_w = sc_dpi(120);
-    let mut y = top + title_h;
-    for (code, desc) in HINTS {
-        let mut r = RECT { left, top: y, right: left + code_w, bottom: y + line };
-        draw_text(hdc, code, &mut r, t.fg, font, flags);
-        let mut r = RECT { left: left + code_w, top: y, right, bottom: y + line };
-        draw_text(hdc, desc, &mut r, t.path_fg, font, flags);
-        y += line;
+
+    for (idx, &(code, desc)) in HINTS.iter().enumerate() {
+        let row = (idx / 2) as i32;
+        let col = (idx % 2) as i32;
+        let x = rc.left + pad + col * (col_w + gap);
+        let y = top + title_h + row * row_step;
+        let card = RECT {
+            left: x,
+            top: y,
+            right: x + col_w,
+            bottom: y + card_h,
+        };
+        paint::round_rect(hdc, card, sc_dpi(7), t.shell_bg, Some(t.border), t.bg);
+        let cw = (measure_in(hdc, fmono, code) + sc_dpi(12)).min(col_w / 2);
+        let mut cr = RECT {
+            left: card.left + sc_dpi(10),
+            top: card.top,
+            right: card.left + sc_dpi(10) + cw,
+            bottom: card.bottom,
+        };
+        draw_text(hdc, code, &mut cr, t.accent, fmono, flags);
+        let mut dr = RECT {
+            left: cr.right + sc_dpi(6),
+            top: card.top,
+            right: card.right - sc_dpi(8),
+            bottom: card.bottom,
+        };
+        draw_text(hdc, desc, &mut dr, t.path_fg, font, flags);
+        hits.push((card, Act::FillSyntax(code)));
     }
 }
 
-/// 横幅和状态栏的绘制。
 unsafe fn paint_strip(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -1762,14 +2307,21 @@ unsafe fn paint_strip(hwnd: HWND) {
     let state = UI.with(|c| {
         c.borrow().as_ref().map(|u| {
             let status = u.toast.clone().unwrap_or_else(|| u.status.clone());
-            (u.foot_wnd, u.view_banner.clone(), status, u.toast.is_some(), u.font_path)
+            (
+                u.foot_wnd,
+                u.view_banner.clone(),
+                status,
+                u.toast.is_some(),
+                u.font_path,
+                u.font_mono,
+            )
         })
     });
-    if let Some((foot_wnd, view_banner, status, is_toast, font)) = state {
+    if let Some((foot_wnd, view_banner, status, is_toast, font, fmono)) = state {
         paint::buffered(hdc, rc, |mem, lrc| unsafe {
             SetBkMode(mem, TRANSPARENT);
             if hwnd == foot_wnd {
-                let hits = paint_foot(mem, lrc, &status, is_toast, &t, font);
+                let hits = paint_foot(mem, lrc, &status, is_toast, &t, font, fmono);
                 UI.with(|c| {
                     if let Some(u) = c.borrow_mut().as_mut() {
                         u.foot_hits = hits;
@@ -1788,74 +2340,177 @@ unsafe fn paint_strip(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-unsafe fn paint_foot(hdc: HDC, rc: RECT, status: &str, is_toast: bool, t: &Theme, font: HFONT) -> Vec<(RECT, Act)> {
-    FillRect(hdc, &rc, theme::solid_brush(t.alt_bg));
-    let line = RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.top + 1 };
-    FillRect(hdc, &line, theme::solid_brush(t.border));
+unsafe fn paint_foot(
+    hdc: HDC,
+    rc: RECT,
+    status: &str,
+    is_toast: bool,
+    t: &Theme,
+    font: HFONT,
+    fmono: HFONT,
+) -> Vec<(RECT, Act)> {
+    paint::fill_rect(hdc, rc, t.shell_bg);
+    paint::fill_rect(
+        hdc,
+        RECT {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.top + 1,
+        },
+        t.border,
+    );
     let keys = [
-        ("定位", "Enter / 双击", Act::Activate(false)),
+        ("定位", "Enter", Act::Activate(false)),
         ("打开", "Ctrl+双击", Act::Activate(true)),
-        ("复制路径", "Ctrl+C", Act::CopyPath),
+        ("复制", "Ctrl+C", Act::CopyPath),
     ];
     let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-    let pad = sc_dpi(5);
-    let chip_h = sc_dpi(18);
+    let pad = sc_dpi(6);
+    let chip_h = sc_dpi(20);
     let chip_top = rc.top + (rc.bottom - rc.top - chip_h) / 2;
     let mut right = rc.right - sc_dpi(14);
     let mut hits = Vec::new();
     for (label, key, act) in keys.iter().rev() {
-        let kw = measure_text(font, key) + pad * 2;
-        let chip = RECT { left: right - kw, top: chip_top, right, bottom: chip_top + chip_h };
-        paint::round_rect(hdc, chip, sc_dpi(4), t.bg, Some(t.border), t.alt_bg);
+        let kw = measure_in(hdc, fmono, key) + pad * 2;
+        let chip = RECT {
+            left: right - kw,
+            top: chip_top,
+            right,
+            bottom: chip_top + chip_h,
+        };
+        paint::round_rect(hdc, chip, sc_dpi(5), t.bg, Some(t.border), t.shell_bg);
         let mut kr = chip;
-        draw_text(hdc, key, &mut kr, t.path_fg, font, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        let lw = measure_text(font, label);
-        let label_left = chip.left - sc_dpi(4) - lw;
-        let mut lr = RECT { left: label_left, top: rc.top, right: chip.left, bottom: rc.bottom };
+        draw_text(
+            hdc,
+            key,
+            &mut kr,
+            t.fg,
+            fmono,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        let lw = measure_in(hdc, font, label);
+        let label_left = chip.left - sc_dpi(5) - lw;
+        let mut lr = RECT {
+            left: label_left,
+            top: rc.top,
+            right: chip.left,
+            bottom: rc.bottom,
+        };
         draw_text(hdc, label, &mut lr, t.path_fg, font, flags);
-        hits.push((RECT { left: label_left, top: rc.top, right, bottom: rc.bottom }, *act));
+        hits.push((
+            RECT {
+                left: label_left,
+                top: rc.top,
+                right,
+                bottom: rc.bottom,
+            },
+            act.clone(),
+        ));
         right = label_left - sc_dpi(12);
     }
     let color = if is_toast { t.accent } else { t.path_fg };
-    let mut r = RECT { left: rc.left + sc_dpi(14), top: rc.top, right, bottom: rc.bottom };
+    let mut r = RECT {
+        left: rc.left + sc_dpi(14),
+        top: rc.top,
+        right,
+        bottom: rc.bottom,
+    };
     draw_text(hdc, status, &mut r, color, font, flags | DT_END_ELLIPSIS);
     hits
 }
 
-unsafe fn paint_banner(hdc: HDC, rc: RECT, b: &Banner, t: &Theme, font: HFONT) -> Vec<(RECT, Act)> {
-    let (text, bg, fg, permille, actions): (&str, u32, u32, Option<u16>, Vec<(&str, Act)>) = match b {
+unsafe fn paint_banner(
+    hdc: HDC,
+    rc: RECT,
+    b: &Banner,
+    t: &Theme,
+    font: HFONT,
+) -> Vec<(RECT, Act)> {
+    let (text, bg, fg, permille, actions) = match b {
         Banner::Indexing { text, permille } => (text, t.warn_bg, t.warn, *permille, Vec::new()),
         Banner::Truncated { text } => (text, t.warn_bg, t.warn, None, Vec::new()),
-        Banner::DriveFailed { text } => (text, t.err_bg, t.err, None, vec![("重试", Act::RetryFailedDrives)]),
+        Banner::DriveFailed { text } => (
+            text,
+            t.err_bg,
+            t.err,
+            None,
+            vec![("重试", Act::RetryFailedDrives)],
+        ),
         Banner::ScopeInvalid { text } => (
             text,
             t.err_bg,
             t.err,
             None,
-            vec![("改搜全部盘", Act::SearchAllScopes), ("从预设中移除", Act::RemovePreset)],
+            vec![
+                ("改搜全部盘", Act::SearchAllScopes),
+                ("从预设中移除", Act::RemovePreset),
+            ],
         ),
     };
-    FillRect(hdc, &rc, theme::solid_brush(bg));
+    paint::fill_rect(hdc, rc, bg);
+    paint::fill_rect(
+        hdc,
+        RECT {
+            left: rc.left,
+            top: rc.bottom - 1,
+            right: rc.right,
+            bottom: rc.bottom,
+        },
+        t.border,
+    );
     let pad = sc_dpi(14);
     let gap = sc_dpi(12);
     let mut right = rc.right - pad;
     let mut hits = Vec::new();
-    for (label, act) in actions.iter().rev() {
-        let w = measure_text(font, label);
-        let r = RECT { left: right - w, top: rc.top, right, bottom: rc.bottom };
+    for (label, act) in actions.into_iter().rev() {
+        let w = measure_in(hdc, font, label);
+        let r = RECT {
+            left: right - w,
+            top: rc.top,
+            right,
+            bottom: rc.bottom,
+        };
         let mut lr = r;
-        draw_text(hdc, label, &mut lr, t.accent, font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        hits.push((r, *act));
+        draw_text(
+            hdc,
+            label,
+            &mut lr,
+            t.accent,
+            font,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        hits.push((r, act));
         right -= w + gap;
     }
     let bar = permille.map(|_| sc_dpi(4));
-    let mut tr = RECT { left: rc.left + pad, top: rc.top, right, bottom: rc.bottom - bar.unwrap_or(0) };
-    draw_text(hdc, text, &mut tr, fg, font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    let mut tr = RECT {
+        left: rc.left + pad,
+        top: rc.top,
+        right,
+        bottom: rc.bottom - bar.unwrap_or(0),
+    };
+    draw_text(
+        hdc,
+        text,
+        &mut tr,
+        fg,
+        font,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
     if let (Some(p), Some(h)) = (permille, bar) {
-        let track = RECT { left: rc.left + pad, top: rc.bottom - h - sc_dpi(3), right: rc.right - pad, bottom: rc.bottom - sc_dpi(3) };
+        let track = RECT {
+            left: rc.left + pad,
+            top: rc.bottom - h - sc_dpi(4),
+            right: rc.right - pad,
+            bottom: rc.bottom - sc_dpi(4),
+        };
         paint::round_rect(hdc, track, h, t.border, None, bg);
         let w = (track.right - track.left) * p as i32 / 1000;
-        let fill = RECT { right: track.left + w, ..track };
+        let fill = RECT {
+            right: track.left + w,
+            ..track
+        };
         paint::round_rect(hdc, fill, h, t.accent, None, t.border);
     }
     hits
@@ -1864,7 +2519,7 @@ unsafe fn paint_banner(hdc: HDC, rc: RECT, b: &Banner, t: &Theme, font: HFONT) -
 fn act_at(hits: &[(RECT, Act)], x: i32, y: i32) -> Option<Act> {
     hits.iter()
         .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-        .map(|(_, a)| *a)
+        .map(|(_, a)| a.clone())
 }
 
 unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1910,7 +2565,6 @@ fn y_to_index(list: HWND, y: i32) -> i32 {
     geometry(list).index_at(y, scroll_y).unwrap_or(-1)
 }
 
-/// 如果 (x, y) 在滚动条区域，开始拖动。
 unsafe fn start_thumb_drag(list: HWND, x: i32, y: i32) -> bool {
     let mut rc = RECT::default();
     let _ = GetClientRect(list, &mut rc);
@@ -1922,8 +2576,11 @@ unsafe fn start_thumb_drag(list: HWND, x: i32, y: i32) -> bool {
     let Some((top, h)) = scroll_thumb(g.total(), g.view_h, scroll, sc_dpi(28)) else {
         return false;
     };
-    // 点在滑块外时让滑块中心跳到鼠标处
-    let grab = if y >= top && y < top + h { y - top } else { h / 2 };
+    let grab = if y >= top && y < top + h {
+        y - top
+    } else {
+        h / 2
+    };
     UI.with(|c| {
         if let Some(u) = c.borrow_mut().as_mut() {
             u.drag_grab = Some(grab);
@@ -1983,7 +2640,6 @@ unsafe extern "system" fn results_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             let idx = y_to_index(hwnd, y);
-            // 焦点交还搜索框，保证可继续打字；点击只改选中
             if let Some(edit) = UI.with(|c| c.borrow().as_ref().map(|u| u.edit)) {
                 let _ = SetFocus(Some(edit));
             }
@@ -2006,7 +2662,9 @@ unsafe extern "system" fn results_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         WM_LBUTTONUP => {
             let dragging = UI.with(|c| {
-                c.borrow_mut().as_mut().is_some_and(|u| u.drag_grab.take().is_some())
+                c.borrow_mut()
+                    .as_mut()
+                    .is_some_and(|u| u.drag_grab.take().is_some())
             });
             if dragging {
                 let _ = ReleaseCapture();
@@ -2099,24 +2757,65 @@ unsafe extern "system" fn results_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
 }
 
-/// 搜索窗的背景：输入区、标签栏底色、分隔线和放大镜。
-unsafe fn paint_frame(hdc: HDC, hwnd: HWND) {
-    let t = theme::current();
+/// 绘制无边框命令面板外壳：纯白大搜索区、极浅壳体分类栏、靛蓝放大镜与 Win10 圆角外描边。
+unsafe fn paint_frame(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    FillRect(hdc, &rc, theme::solid_brush(t.bg));
-    let (input_h, bar_h) = (sc_dpi(INPUT_H), sc_dpi(BAR_H));
-    let bar = RECT { left: rc.left, top: input_h, right: rc.right, bottom: input_h + bar_h };
-    FillRect(hdc, &bar, theme::solid_brush(t.alt_bg));
-    let border = theme::solid_brush(t.border);
-    for y in [input_h, input_h + bar_h - 1] {
-        let line = RECT { left: rc.left, top: y, right: rc.right, bottom: y + 1 };
-        FillRect(hdc, &line, border);
-    }
-    if let Some(font) = UI.with(|c| c.borrow().as_ref().map(|u| u.font_icon)) {
-        let mut r = RECT { left: rc.left + sc_dpi(14), top: rc.top, right: rc.left + sc_dpi(40), bottom: input_h };
-        draw_text(hdc, "\u{E721}", &mut r, t.path_fg, font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    }
+    let t = theme::current();
+    let (icon_font, by_sys) = UI
+        .with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|u| (u.font_icon, u.rounded_by_system))
+        })
+        .unwrap_or((HFONT(std::ptr::null_mut()), true));
+
+    paint::buffered(hdc, rc, |mem, lrc| unsafe {
+        if !by_sys {
+            paint::round_rect(mem, lrc, sc_dpi(10), t.bg, Some(t.border_strong), t.bg);
+        } else {
+            paint::fill_rect(mem, lrc, t.bg);
+        }
+        let edge = if by_sys { 0 } else { 1 };
+        let (input_h, bar_h) = (sc_dpi(INPUT_H), sc_dpi(BAR_H));
+        let bar = RECT {
+            left: edge,
+            top: edge + input_h,
+            right: lrc.right - edge,
+            bottom: edge + input_h + bar_h,
+        };
+        paint::fill_rect(mem, bar, t.shell_bg);
+        for y in [edge + input_h, edge + input_h + bar_h - 1] {
+            paint::fill_rect(
+                mem,
+                RECT {
+                    left: edge,
+                    top: y,
+                    right: lrc.right - edge,
+                    bottom: y + 1,
+                },
+                t.border,
+            );
+        }
+        // 品牌靛蓝搜索放大镜
+        let mut ir = RECT {
+            left: edge + sc_dpi(16),
+            top: edge,
+            right: edge + sc_dpi(42),
+            bottom: edge + input_h,
+        };
+        draw_text(
+            mem,
+            "\u{E721}",
+            &mut ir,
+            t.accent,
+            icon_font,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    });
+    let _ = EndPaint(hwnd, &ps);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2148,11 +2847,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        // 点击外部失焦自动隐藏（弹出菜单期间屏蔽）
+        WM_ACTIVATE => {
+            let active_state = (wp.0 & 0xFFFF) as u32;
+            if active_state == WA_INACTIVE {
+                let should_hide = UI.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .is_some_and(|u| !u.in_menu)
+                });
+                if should_hide {
+                    if let Some(list) = UI.with(|c| c.borrow().as_ref().map(|u| u.list)) {
+                        hide_window(hwnd, list);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        // 按住顶部搜索栏空白区可自由拖动命令面板
+        WM_LBUTTONDOWN => {
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            if y < sc_dpi(INPUT_H + BAR_H) {
+                let _ = ReleaseCapture();
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_NCLBUTTONDOWN,
+                    Some(WPARAM(HTCAPTION as usize)),
+                    Some(LPARAM(0)),
+                );
+                if let Some(edit) = UI.with(|c| c.borrow().as_ref().map(|u| u.edit)) {
+                    let _ = SetFocus(Some(edit));
+                }
+            }
+            LRESULT(0)
+        }
         WM_DRAWITEM => {
             let dis = &*(lp.0 as *const DRAWITEMSTRUCT);
             if dis.CtlID == SCOPE_ID {
                 draw_scope_button(dis);
-            } else if dis.CtlID >= CAT_BASE && (dis.CtlID as usize) < CAT_BASE as usize + CATS.len() {
+            } else if dis.CtlID == SETTINGS_ID {
+                draw_settings_button(dis);
+            } else if dis.CtlID >= CAT_BASE && (dis.CtlID as usize) < CAT_BASE as usize + CATS.len()
+            {
                 draw_cat_button(dis);
             }
             LRESULT(1)
@@ -2164,9 +2900,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SetBkColor(hdc, COLORREF(t.bg));
             LRESULT(theme::solid_brush(t.bg).0 as isize)
         }
-        WM_ERASEBKGND => {
-            paint_frame(HDC(wp.0 as *mut c_void), hwnd);
-            LRESULT(1)
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            paint_frame(hwnd);
+            LRESULT(0)
         }
         WM_COMMAND => {
             let id = (wp.0 as u32) & 0xFFFF;
@@ -2175,6 +2912,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 do_search();
             } else if id == SCOPE_ID {
                 open_scope_menu(hwnd);
+            } else if id == SETTINGS_ID {
+                if let Some(list) = UI.with(|c| c.borrow().as_ref().map(|u| u.list)) {
+                    hide_window(hwnd, list);
+                }
+                crate::settings_win::open();
             } else if id >= CAT_BASE && (id as usize) < CAT_BASE as usize + CATS.len() {
                 set_category(CATS[(id - CAT_BASE) as usize].0);
             }
@@ -2182,7 +2924,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SIZE => {
             layout(hwnd);
-            let _ = InvalidateRect(Some(hwnd), None, true);
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -2198,5 +2940,145 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drive_ready_message_keeps_selected_file_and_scroll() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        // 搜索线程与配置缓存都是进程单例；子进程使用空配置，不读取用户的最近记录。
+        const CHILD: &str = "SAVE_SEARCH_TEST_DRIVE_READY";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("ss-search-window-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "searchwin::tests::drive_ready_message_keeps_selected_file_and_scroll",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("APPDATA", &dir)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        fn wait_for_results(count: usize) {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                unsafe {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if UI.with(|c| c.borrow().as_ref().unwrap().results.len() == count) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "timed out waiting for {count} results"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let mut c_drive = ss_core::IndexBuilder::new(b'C');
+        for i in 0..40 {
+            c_drive.push(60 + i, 5, 0, &format!("hit_{i:02}.txt"));
+        }
+        let mut catalog = Catalog::default();
+        catalog.insert_loaded_drive(c_drive.finish(), None);
+        catalog.mark_drive_failed('D', String::new());
+        catalog.set_drive_progress('D', DriveState::Loading);
+        ss_config::update_settings(|s| s.last_scope = "D".into()).unwrap();
+        let shared = Arc::new(RwLock::new(Some(catalog)));
+        let hwnd = init(shared.clone()).unwrap();
+        send(hwnd, WM_APP_INDEX_READY, 0, 0);
+        let (edit, combo) = UI.with(|c| {
+            let state = c.borrow();
+            let u = state.as_ref().unwrap();
+            (u.edit, u.combo)
+        });
+        persist_last_query();
+        assert_eq!(ss_config::load_settings().last_scope, "D");
+        choose_scope(combo, 0);
+        persist_last_query();
+        assert!(ss_config::load_settings().last_scope.is_empty());
+        set_text(edit, "hit");
+        wait_for_results(40);
+        let path = UI.with(|c| {
+            let mut state = c.borrow_mut();
+            let u = state.as_mut().unwrap();
+            u.sel = 10;
+            u.scroll_y = 120.0;
+            u.target_y = 150.0;
+            u.results[u.sel as usize].path.clone()
+        });
+
+        let mut d_drive = ss_core::IndexBuilder::new(b'D');
+        d_drive.push(60, 5, 0, "hit");
+        shared
+            .write()
+            .as_mut()
+            .unwrap()
+            .insert_loaded_drive(d_drive.finish(), None);
+        send(hwnd, WM_APP_INDEX_READY, 0, 0);
+        wait_for_results(41);
+        UI.with(|c| {
+            let state = c.borrow();
+            let u = state.as_ref().unwrap();
+            assert_eq!(u.results[u.sel as usize].path, path);
+            assert_eq!((u.scroll_y, u.target_y), (120.0, 150.0));
+        });
+
+        // 先手动切换范围，又收到后台通知。最终结果仍应回到手动查询的首行。
+        choose_scope(combo, 1);
+        send(hwnd, WM_APP_INDEX_READY, 0, 0);
+        wait_for_results(40);
+        UI.with(|c| {
+            let state = c.borrow();
+            let u = state.as_ref().unwrap();
+            assert_eq!((u.sel, u.scroll_y, u.target_y), (0, 0.0, 0.0));
+        });
+        unsafe {
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn pending_drive_preference_survives_hide_and_yields_to_user_choice() {
+        let mut wanted = "D".to_owned();
+        assert_eq!(
+            refresh_scope_choice(&mut wanted, "", &['C'], &[], true),
+            (0, true)
+        );
+        assert_eq!(wanted, "D");
+        assert_eq!(
+            refresh_scope_choice(&mut wanted, "", &['C', 'D'], &[], false),
+            (2, false)
+        );
+        for explicit in ["C", ""] {
+            let mut choice = explicit.to_owned();
+            assert!(refresh_scope_choice(&mut choice, explicit, &['C', 'D'], &[], false).1);
+            assert_eq!(choice, explicit);
+        }
+        assert_eq!(
+            refresh_scope_choice(&mut wanted, "", &['C'], &[], false),
+            (0, true)
+        );
+        assert!(wanted.is_empty());
     }
 }

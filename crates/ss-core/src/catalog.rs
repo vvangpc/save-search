@@ -8,9 +8,12 @@ use std::time::Instant;
 
 use crate::category::{Category, CategoryCounts};
 use crate::drives::{list_volumes, ntfs_fixed_drives};
-use crate::index::{compile_query, Change, Index, ScanSpec, ScoreKey, SearchResult};
+use crate::index::{
+    compile_query, Change, Index, Scan, ScanSpec, ScoreKey, SearchResult, PAR_MIN_NODES,
+};
 use crate::mft::{
     build_index_for_drive, build_index_for_drive_with_progress, current_usn_state, read_changes,
+    usn_requires_rebuild,
 };
 use crate::persist;
 
@@ -69,10 +72,12 @@ pub struct SearchRequest<'a> {
     pub hide_system: bool,
 }
 
-/// 排除目录的解析结果。`find_dir_by_path` 是线性扫描，不缓存则每次击键都要重跑。
+/// 排除目录的解析结果。按盘记录目录结构版本号 `dir_generation`，
+/// 普通文件增删不会冲刷排除缓存，C 盘目录变动也不会触发 D 盘重扫。
 struct ExcludeCache {
-    generation: u64,
-    /// 每个路径解析到的（盘下标，目录节点 id）。
+    /// 每个已索引盘的 `(盘符, dir_generation)` 快照。
+    drive_dir_gens: Vec<(char, u64)>,
+    /// 每个路径解析到的 `(盘下标, 目录节点 id)`。
     entries: Vec<(String, Option<(usize, u32)>)>,
 }
 
@@ -110,6 +115,10 @@ fn cache_path(dir: &Path, letter: char) -> PathBuf {
     dir.join(format!("index_{}.ssidx", letter.to_ascii_uppercase()))
 }
 
+impl Default for Catalog {
+    fn default() -> Self { Self::from_indexes(Vec::new()) }
+}
+
 impl Catalog {
     fn from_indexes(indexes: Vec<Index>) -> Catalog {
         let statuses = indexes
@@ -131,7 +140,7 @@ impl Catalog {
 
     /// 仅全量构建（不读写缓存），用于测试/示例。
     pub fn build_all() -> Catalog {
-        let mut cat = Self::from_indexes(Vec::new());
+        let mut cat = Self::default();
         for letter in ntfs_fixed_drives() {
             match build_index_for_drive(letter) {
                 Ok(idx) => cat.push_loaded(idx, None),
@@ -146,6 +155,130 @@ impl Catalog {
     /// 各盘并行加载/构建（缓存读取与 MFT 枚举都是 I/O 为主，多盘可叠加）。
     pub fn build_or_load(cache_dir: &Path, only: &[char]) -> Catalog {
         Self::build_or_load_with_progress(cache_dir, only, &|_, _| {})
+    }
+
+    /// 仅初始化待加载状态（用于「已就绪盘先可搜，慢盘后台热插」启动模式）。
+    /// 返回 `(初始 Catalog, 需要加载/构建的盘符列表)`。
+    pub fn new_pending(only: &[char]) -> (Catalog, Vec<char>) {
+        let only_up: Vec<char> = only.iter().map(|c| c.to_ascii_uppercase()).collect();
+        let letters: Vec<char> = ntfs_fixed_drives()
+            .into_iter()
+            .filter(|l| only_up.is_empty() || only_up.contains(l))
+            .collect();
+        let mut cat = Self::default();
+        for &letter in &letters {
+            cat.statuses.push(DriveStatus {
+                letter,
+                state: DriveState::Loading,
+                last_error: None,
+            });
+        }
+        let missing: Vec<char> = only_up
+            .into_iter()
+            .filter(|l| !letters.contains(l))
+            .collect();
+        if !missing.is_empty() {
+            let volumes = list_volumes();
+            for letter in missing {
+                if !cat.statuses.iter().any(|s| s.letter == letter) {
+                    let reason = volumes
+                        .iter()
+                        .find(|v| v.letter == letter)
+                        .and_then(|v| v.reason.clone())
+                        .unwrap_or_else(|| "盘不存在".to_string());
+                    cat.push_failed(letter, reason);
+                }
+            }
+        }
+        cat.statuses.sort_by_key(|s| s.letter);
+        (cat, letters)
+    }
+
+    /// 加载或构建单个盘（供并行逐盘热插启动使用）。
+    pub fn load_or_build_drive(
+        cache_dir: &Path,
+        letter: char,
+        on_event: &(dyn Fn(char, DriveState) + Sync),
+    ) -> Result<(Index, Option<String>), String> {
+        let _ = std::fs::create_dir_all(cache_dir);
+        Self::load_or_build(cache_dir, letter, on_event)
+    }
+
+    /// 热插入单个已完成加载/构建的盘（已有同盘符索引则替换），立即参与搜索。
+    pub fn insert_loaded_drive(&mut self, idx: Index, warning: Option<String>) {
+        let letter = idx.drive_letter();
+        match self.indexes.iter_mut().find(|i| i.drive_letter() == letter) {
+            Some(slot) => *slot = idx,
+            None => {
+                self.indexes.push(idx);
+                self.indexes.sort_by_key(|i| i.drive_letter());
+            }
+        }
+        self.generation += 1;
+        self.statuses.retain(|s| s.letter != letter);
+        self.statuses.push(DriveStatus {
+            letter,
+            state: DriveState::Ready,
+            last_error: warning,
+        });
+        self.statuses.sort_by_key(|s| s.letter);
+        self.clear_path_caches();
+    }
+
+    /// 将某盘标记为加载失败（若该盘已有旧索引则保留旧索引并把错误记到 `last_error`）。
+    pub fn mark_drive_failed(&mut self, letter: char, reason: String) {
+        let letter = letter.to_ascii_uppercase();
+        if self.indexes.iter().any(|i| i.drive_letter() == letter) {
+            if let Some(st) = self.statuses.iter_mut().find(|s| s.letter == letter) {
+                st.last_error = Some(reason);
+            }
+            return;
+        }
+        self.statuses.retain(|s| s.letter != letter);
+        self.statuses.push(DriveStatus {
+            letter,
+            state: DriveState::Failed { reason },
+            last_error: None,
+        });
+        self.statuses.sort_by_key(|s| s.letter);
+    }
+
+    /// 更新某盘的进行中状态（如 `Loading` / `Building`），已有 `Ready` 索引时不回退。
+    pub fn set_drive_progress(&mut self, letter: char, state: DriveState) {
+        let letter = letter.to_ascii_uppercase();
+        if let Some(st) = self.statuses.iter_mut().find(|s| s.letter == letter) {
+            if !matches!(st.state, DriveState::Ready) {
+                st.state = state;
+            }
+        }
+    }
+
+    /// 是否还有盘处于首次加载或构建中。
+    pub fn has_pending_drives(&self) -> bool {
+        self.statuses
+            .iter()
+            .any(|s| matches!(s.state, DriveState::Loading | DriveState::Building { .. }))
+    }
+
+    /// 在目录锁外准备重建盘的快照。调用方确认仍可换入后再提交。
+    pub fn prepare_drive(cache_dir: &Path, idx: &Index) -> std::io::Result<persist::PreparedIndex> {
+        std::fs::create_dir_all(cache_dir)?;
+        persist::prepare_index(idx, &cache_path(cache_dir, idx.drive_letter()))
+    }
+
+    /// 保存单个盘的索引到磁盘缓存（供手动重建或自动恢复后立即持久化）。
+    pub fn save_drive(&self, cache_dir: &Path, letter: char) -> std::io::Result<()> {
+        let letter = letter.to_ascii_uppercase();
+        let Some(idx) = self.indexes.iter().find(|i| i.drive_letter() == letter) else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(cache_dir)?;
+        persist::save_index(idx, &cache_path(cache_dir, letter))
+    }
+
+    fn clear_path_caches(&self) {
+        *self.folder_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.exclude_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// 同 [`build_or_load`](Self::build_or_load)，并通过 `on_event` 报告每个盘的状态变化。
@@ -183,7 +316,7 @@ impl Catalog {
                 .collect()
         });
 
-        let mut cat = Self::from_indexes(Vec::new());
+        let mut cat = Self::default();
         for (letter, outcome) in outcomes {
             match outcome {
                 Ok((idx, warning)) => cat.push_loaded(idx, warning),
@@ -193,13 +326,20 @@ impl Catalog {
                 }
             }
         }
-        // 用户选了但当前不可索引的盘（已拔出、换了文件系统）也要给出原因。
-        for letter in only_up {
-            if !letters.contains(&letter) && !cat.statuses.iter().any(|s| s.letter == letter) {
-                let reason = list_volumes()
-                    .into_iter()
+        // 用户选了但当前不可索引的盘（已拔出、换了文件系统）也要给出原因，只枚举一次卷列表。
+        let missing: Vec<char> = only_up
+            .into_iter()
+            .filter(|letter| {
+                !letters.contains(letter) && !cat.statuses.iter().any(|s| s.letter == *letter)
+            })
+            .collect();
+        if !missing.is_empty() {
+            let volumes = list_volumes();
+            for letter in missing {
+                let reason = volumes
+                    .iter()
                     .find(|v| v.letter == letter)
-                    .and_then(|v| v.reason)
+                    .and_then(|v| v.reason.clone())
                     .unwrap_or_else(|| "盘不存在".to_string());
                 on_event(letter, DriveState::Failed { reason: reason.clone() });
                 cat.push_failed(letter, reason);
@@ -248,15 +388,15 @@ impl Catalog {
         Ok((idx, warning))
     }
 
-    /// 尝试加载某盘缓存并校验 + 追赶。失败返回 None（触发全量重建）。
+    /// 尝试加载某盘缓存并校验 + 追赶。失败或日志已失效返回 None（触发全量重建）。
     fn try_load(cache_dir: &Path, letter: char) -> Option<LoadedDrive> {
         let mut idx = persist::load_index(&cache_path(cache_dir, letter)).ok()?;
-        let (serial, journal_id, first_usn, _next) = current_usn_state(letter).ok()?;
-        // 卷变化 / 日志重建 / 缓存太旧（日志已截断）→ 全量重建
+        let (serial, journal_id, first_usn, current_next) = current_usn_state(letter).ok()?;
+        // 卷变化 / 日志重建 / 缓存过旧或游标异常超前 → 全量重建
         if idx.volume_serial() != serial || idx.usn_journal_id() != journal_id {
             return None;
         }
-        if idx.next_usn() < first_usn {
+        if idx.next_usn() < first_usn || idx.next_usn() > current_next {
             return None;
         }
         let warning = match read_changes(letter, journal_id, idx.next_usn()) {
@@ -265,6 +405,8 @@ impl Catalog {
                 idx.set_next_usn(new_next);
                 None
             }
+            // 读取期若日志已被删除或截断，立即回退到启动全量重建，不交付过时索引。
+            Err(e) if usn_requires_rebuild(&e) => return None,
             Err(e) => Some(format!("读取文件变更失败：{e}")),
         };
         Some((idx, warning))
@@ -393,8 +535,8 @@ impl Catalog {
             last_error: None,
         });
         self.statuses.sort_by_key(|s| s.letter);
-        // 节点 id 已全部变化，文件夹解析缓存作废（校验也会拦住，这里直接清掉更省）
-        *self.folder_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // 节点 id 与盘下标可能变化，清理路径与排除目录缓存
+        self.clear_path_caches();
     }
 
     /// 移除某盘的索引和状态，返回是否有变化。磁盘缓存不动，由调用方决定。
@@ -408,7 +550,7 @@ impl Catalog {
         }
         self.generation += 1;
         // 缓存里的盘下标已失效
-        *self.folder_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.clear_path_caches();
         true
     }
 
@@ -501,36 +643,62 @@ impl Catalog {
         Some((di, id))
     }
 
-    /// 返回每个盘要排除的目录节点 id。结果带缓存：路径列表和 generation 都没变时直接复用；
-    /// 只有 generation 变了时，已解析的条目用 `is_live_dir_at` 校验，其余的才重新解析。
+    /// 返回每个盘要排除的目录节点 id。
+    /// 按盘追踪 `dir_generation`：普通文件增删不会触发任何重扫；即使某盘目录结构变化，
+    /// 也只重扫属于该变化盘的排除项，避免「一个不存在的排除目录每 2 秒触发一次全盘线性扫描」。
     fn resolve_excludes(&self, dirs: &[String]) -> Vec<Vec<u32>> {
         let mut per_drive = vec![Vec::new(); self.indexes.len()];
         if dirs.is_empty() {
             return per_drive;
         }
+        let cur_gens: Vec<(char, u64)> = self
+            .indexes
+            .iter()
+            .map(|idx| (idx.drive_letter(), idx.dir_generation()))
+            .collect();
         let mut cache = self.exclude_cache.lock().unwrap_or_else(|p| p.into_inner());
         let same_dirs = cache.as_ref().is_some_and(|c| {
             c.entries.len() == dirs.len() && c.entries.iter().zip(dirs).all(|(e, d)| &e.0 == d)
         });
-        if !same_dirs {
+        let same_drive_layout = cache.as_ref().is_some_and(|c| {
+            c.drive_dir_gens.len() == cur_gens.len()
+                && c.drive_dir_gens
+                    .iter()
+                    .zip(&cur_gens)
+                    .all(|((l1, _), (l2, _))| l1 == l2)
+        });
+
+        if !same_dirs || !same_drive_layout {
             *cache = Some(ExcludeCache {
-                generation: self.generation,
+                drive_dir_gens: cur_gens,
                 entries: dirs.iter().map(|d| (d.clone(), self.resolve_dir(d))).collect(),
             });
-        } else if let Some(c) = cache.as_mut().filter(|c| c.generation != self.generation) {
-            c.generation = self.generation;
+        } else if let Some(c) = cache.as_mut().filter(|c| c.drive_dir_gens != cur_gens) {
+            let changed_drives: Vec<char> = c
+                .drive_dir_gens
+                .iter()
+                .zip(&cur_gens)
+                .filter(|((_, old_g), (_, new_g))| old_g != new_g)
+                .map(|((l, _), _)| *l)
+                .collect();
+            c.drive_dir_gens = cur_gens;
             for (path, resolved) in &mut c.entries {
-                let still_valid = resolved.is_some_and(|(di, id)| {
-                    self.indexes.get(di).is_some_and(|idx| idx.is_live_dir_at(id, path))
-                });
-                if !still_valid {
-                    *resolved = self.resolve_dir(path);
+                let target_drive = path.chars().next().map(|ch| ch.to_ascii_uppercase());
+                if target_drive.is_some_and(|dl| changed_drives.contains(&dl)) {
+                    let still_valid = resolved.is_some_and(|(di, id)| {
+                        self.indexes.get(di).is_some_and(|idx| idx.is_live_dir_at(id, path))
+                    });
+                    if !still_valid {
+                        *resolved = self.resolve_dir(path);
+                    }
                 }
             }
         }
         if let Some(c) = cache.as_ref() {
             for (di, id) in c.entries.iter().filter_map(|(_, r)| *r) {
-                per_drive[di].push(id);
+                if di < per_drive.len() {
+                    per_drive[di].push(id);
+                }
             }
         }
         per_drive
@@ -541,7 +709,7 @@ impl Catalog {
         self.indexes.iter().position(|i| i.drive_letter() == letter)
     }
 
-    /// 执行一次搜索：各盘全量扫描 → 全局排序 → 取前 `limit` → 只为前 `limit` 条还原字符串。
+    /// 执行一次搜索：通过常驻线程池跨盘统一分片并行扫描 → 全局排序 → 取前 `limit` → 还原字符串。
     pub fn query(&self, req: &SearchRequest) -> SearchResponse {
         let started = Instant::now();
         let compiled = compile_query(req.query);
@@ -552,24 +720,86 @@ impl Catalog {
         let mut total_hits = 0usize;
         let mut category_counts = CategoryCounts::default();
         let mut cancelled = false;
-        for (di, ancestor) in targets {
-            let scan = self.indexes[di].scan_sorted(&ScanSpec {
-                query: &compiled,
-                category: req.category,
-                ancestor,
-                limit: req.limit,
-                cancel: req.cancel,
-                excluded: &excluded[di],
-                hide_system: req.hide_system,
-            });
-            total_hits += scan.total_hits;
-            category_counts.merge(&scan.category_counts);
-            merged.extend(scan.hits.into_iter().map(|(k, id)| (k, di, id)));
-            if scan.cancelled {
-                cancelled = true;
-                break;
+
+        if !compiled.is_empty() && !targets.is_empty() {
+            let total_nodes: usize = targets.iter().map(|&(di, _)| self.indexes[di].len()).sum();
+            let workers = crate::pool::parallelism();
+            let use_parallel = workers > 1 && (total_nodes >= PAR_MIN_NODES || targets.len() > 1);
+
+            if !use_parallel {
+                for &(di, ancestor) in &targets {
+                    let n = self.indexes[di].len();
+                    if n < 2 {
+                        continue;
+                    }
+                    let scan = self.indexes[di].collect_range(
+                        1,
+                        n as u32,
+                        &ScanSpec {
+                            query: &compiled,
+                            category: req.category,
+                            ancestor,
+                            limit: req.limit,
+                            cancel: req.cancel,
+                            excluded: &excluded[di],
+                            hide_system: req.hide_system,
+                        },
+                    );
+                    total_hits += scan.total_hits;
+                    category_counts.merge(&scan.category_counts);
+                    merged.extend(scan.hits.into_iter().map(|(k, id)| (k, di, id)));
+                    if scan.cancelled {
+                        cancelled = true;
+                        break;
+                    }
+                }
+            } else {
+                // 跨盘构建统一分片列表：每块至少 65,536 节点，减少小盘过度切分。
+                let target_chunks = (workers * 2).max(targets.len());
+                let chunk_size = total_nodes.div_ceil(target_chunks).max(65_536);
+                let mut tasks: Vec<(usize, u32, u32, Option<u32>)> = Vec::new();
+                for &(di, ancestor) in &targets {
+                    let n = self.indexes[di].len();
+                    if n < 2 {
+                        continue;
+                    }
+                    let mut lo = 1usize;
+                    while lo < n {
+                        let hi = (lo + chunk_size).min(n);
+                        tasks.push((di, lo as u32, hi as u32, ancestor));
+                        lo = hi;
+                    }
+                }
+                let results: Vec<Mutex<Option<(usize, Scan)>>> =
+                    (0..tasks.len()).map(|_| Mutex::new(None)).collect();
+                crate::pool::parallel_for(tasks.len(), |ti| {
+                    let (di, lo, hi, ancestor) = tasks[ti];
+                    let scan = self.indexes[di].collect_range(
+                        lo,
+                        hi,
+                        &ScanSpec {
+                            query: &compiled,
+                            category: req.category,
+                            ancestor,
+                            limit: req.limit,
+                            cancel: req.cancel,
+                            excluded: &excluded[di],
+                            hide_system: req.hide_system,
+                        },
+                    );
+                    *results[ti].lock().unwrap_or_else(|p| p.into_inner()) = Some((di, scan));
+                });
+                for slot in results {
+                    if let Some((di, scan)) = slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                        total_hits += scan.total_hits;
+                        category_counts.merge(&scan.category_counts);
+                        merged.extend(scan.hits.into_iter().map(|(k, id)| (k, di, id)));
+                        cancelled |= scan.cancelled;
+                    }
+                }
             }
         }
+
         merged.sort_unstable();
         merged.truncate(req.limit);
         let items: Vec<SearchResult> = merged
@@ -878,5 +1108,55 @@ mod tests {
         let r = cat.search("report", Some('C'), Some("D:\\Work"), Category::All, 10);
         assert_eq!(r[0].path, "D:\\Work\\report_d.txt");
         assert!(cat.search("", None, None, Category::All, 10).is_empty());
+    }
+
+    #[test]
+    fn incremental_drive_insertion_and_root_exclude_work() {
+        let mut cat = Catalog::from_indexes(Vec::new());
+        cat.statuses.push(DriveStatus {
+            letter: 'C',
+            state: DriveState::Loading,
+            last_error: None,
+        });
+        cat.statuses.push(DriveStatus {
+            letter: 'D',
+            state: DriveState::Loading,
+            last_error: None,
+        });
+        assert!(cat.has_pending_drives());
+
+        let mut c = IndexBuilder::new(b'C');
+        c.push(100, 5, DIR, "Users");
+        c.push(200, 100, 0, "report_c.txt");
+        cat.insert_loaded_drive(c.finish(), None);
+        // C 盘就绪后即可立即搜索，此时 D 盘仍在加载中
+        assert!(cat.has_pending_drives());
+        assert_eq!(cat.query(&req("report", Scope::All)).total_hits, 1);
+
+        let mut d = IndexBuilder::new(b'D');
+        d.push(100, 5, DIR, "Work");
+        d.push(200, 100, 0, "report_d.txt");
+        cat.insert_loaded_drive(d.finish(), None);
+        assert!(!cat.has_pending_drives());
+        assert_eq!(cat.query(&req("report", Scope::All)).total_hits, 2);
+
+        // 排除盘根 C:\ 应排除整个 C 盘，同时非法路径 "D" 不应误匹配 D 盘
+        let dirs = vec!["C:\\".to_string(), "D".to_string()];
+        let resp = cat.query(&SearchRequest {
+            exclude_dirs: &dirs,
+            ..req("report", Scope::All)
+        });
+        assert_eq!(resp.total_hits, 1);
+        assert_eq!(resp.items[0].name, "report_d.txt");
+
+        // 预设盘根 C:\ 与非法路径 "C" 语义准确
+        assert_eq!(
+            cat.query(&req("report", Scope::Folder("C:\\".into()))).total_hits,
+            1
+        );
+        assert_eq!(
+            cat.query(&req("report", Scope::Folder("C".into()))).scope_status,
+            ScopeStatus::FolderMissing
+        );
     }
 }

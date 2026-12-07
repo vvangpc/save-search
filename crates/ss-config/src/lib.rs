@@ -274,7 +274,9 @@ pub struct PopupColors {
 
 impl Default for PopupColors {
     fn default() -> Self {
-        Self { enabled: true, open: 0x00FFF4ED, favorite: 0x00E5F4FF, recent: 0x00F0F7ED }
+        // 方案 B 浅色克制极浅微底色（COLORREF 0x00BBGGRR）：
+        // 已打开 #EFF4FF、收藏 #FFF8EA、最近打开 #EFF9F3
+        Self { enabled: true, open: 0x00FFF4EF, favorite: 0x00EAF8FF, recent: 0x00F3F9EF }
     }
 }
 
@@ -294,6 +296,8 @@ pub struct Settings {
     pub recent_max: usize,
     /// 开机自启（计划任务）
     pub autostart: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autostart_error: Option<String>,
     /// 是否启用保存对话框浮窗
     pub popup_enabled: bool,
     pub popup_show_favorites: bool,
@@ -323,6 +327,7 @@ impl Default for Settings {
             result_limit: 200,
             recent_max: 2,
             autostart: false,
+            autostart_error: None,
             popup_enabled: true,
             popup_show_favorites: true,
             popup_show_recent: true,
@@ -416,6 +421,17 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn failed_autostart_change_survives_config_reload() {
+        let mut settings = parse_settings(br#"{"autostart":true}"#).unwrap();
+        assert_eq!(settings.autostart_error, None);
+        settings.autostart_error = Some("删除计划任务失败".into());
+        let bytes = serde_json::to_vec(&settings).unwrap();
+        let loaded = parse_settings(&bytes).unwrap();
+        assert!(loaded.autostart);
+        assert_eq!(loaded.autostart_error, settings.autostart_error);
     }
 
     #[test]

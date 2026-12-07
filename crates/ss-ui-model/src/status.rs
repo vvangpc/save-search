@@ -81,8 +81,8 @@ pub enum Banner {
 }
 
 pub fn banner(v: &ViewInput) -> Option<Banner> {
-    if !v.index_ready {
-        return Some(indexing_banner(v.building));
+    if !v.index_ready || !v.building.is_empty() {
+        return Some(indexing_banner(v.building, v.index_ready));
     }
     if !v.query_empty {
         if let Some(problem) = v.scope_problem {
@@ -113,25 +113,26 @@ pub fn banner(v: &ViewInput) -> Option<Banner> {
     None
 }
 
-fn indexing_banner(building: &[BuildProgress]) -> Banner {
+fn indexing_banner(building: &[BuildProgress], partial_ready: bool) -> Banner {
     let (done, estimated) = building
         .iter()
         .fold((0, 0), |(d, e), p| (d + p.done, e + p.estimated));
     let letters: Vec<String> = building.iter().map(|p| p.letter.to_string()).collect();
+    let suffix = if partial_ready { "已就绪的盘可以先搜索。" } else { "" };
     if letters.is_empty() {
         return Banner::Indexing { text: "正在读取索引…".to_string(), permille: None };
     }
     let who = letters.join("、");
     if estimated == 0 {
         return Banner::Indexing {
-            text: format!("{who} 盘首次建立索引中，已处理 {} 个文件。", grouped(done)),
+            text: format!("{who} 盘首次建立索引中，已处理 {} 个文件。{suffix}", grouped(done)),
             permille: None,
         };
     }
     // 估算值来自 MFT 大小，完成前通常到不了 100%，封顶避免显示已完成
     let permille = (done.saturating_mul(1000) / estimated).min(990) as u16;
     Banner::Indexing {
-        text: format!("{who} 盘首次建立索引中，已处理 {}%。", permille / 10),
+        text: format!("{who} 盘首次建立索引中，已处理 {}%。{suffix}", permille / 10),
         permille: Some(permille),
     }
 }
@@ -277,6 +278,16 @@ mod tests {
         assert!(matches!(banner(&v), Some(Banner::Indexing { permille: Some(990), .. })));
         let v = ViewInput { index_ready: false, ..base() };
         assert!(matches!(banner(&v), Some(Banner::Indexing { permille: None, .. })));
+        // 部分盘已就绪、另一盘仍在建索引时：主体可展示结果，横幅同时提示进度
+        let partial = ViewInput { index_ready: true, building: &building, ..base() };
+        assert_eq!(body(&partial), Body::Results);
+        match banner(&partial) {
+            Some(Banner::Indexing { text, permille }) => {
+                assert_eq!(permille, Some(620));
+                assert!(text.contains("已就绪的盘可以先搜索"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

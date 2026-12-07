@@ -9,6 +9,7 @@ mod drives;
 mod index;
 mod mft;
 mod persist;
+mod pool;
 
 pub use catalog::{
     Catalog, DriveState, DriveStatus, Scope, ScopeStatus, SearchRequest, SearchResponse,
@@ -20,3 +21,5 @@ pub use mft::{
     build_index_for_drive, build_index_for_drive_with_progress, current_usn_state, read_changes,
     usn_requires_rebuild,
 };
+
+pub use persist::PreparedIndex;

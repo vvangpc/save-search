@@ -208,6 +208,11 @@ fn parse_records(buf: &[u8], end: usize, changes: &mut Vec<Change>) {
         if record_len < 60 || offset + record_len > end {
             break;
         }
+        let major_ver = u16::from_le_bytes(rec[4..6].try_into().unwrap());
+        if major_ver != 2 {
+            offset += record_len;
+            continue;
+        }
         let frn = u64::from_le_bytes(rec[8..16].try_into().unwrap());
         let parent_frn = u64::from_le_bytes(rec[16..24].try_into().unwrap());
         let reason = u32::from_le_bytes(rec[40..44].try_into().unwrap());
@@ -354,6 +359,11 @@ pub fn build_index_for_drive_with_progress(
             let record_len = u32::from_le_bytes(rec[0..4].try_into().unwrap()) as usize;
             if record_len < 60 || offset + record_len > end {
                 break;
+            }
+            let major_ver = u16::from_le_bytes(rec[4..6].try_into().unwrap());
+            if major_ver != 2 {
+                offset += record_len;
+                continue;
             }
             let frn = u64::from_le_bytes(rec[8..16].try_into().unwrap());
             let parent_frn = u64::from_le_bytes(rec[16..24].try_into().unwrap());

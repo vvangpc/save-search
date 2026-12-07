@@ -28,8 +28,9 @@ use windows::Win32::UI::Shell::{
     DefSubclassProc, IContextMenu, IContextMenu2, IContextMenu3, IShellBrowser, IShellDispatch2,
     IShellFolder, IShellFolderViewDual, IShellWindows, RemoveWindowSubclass, SHBindToParent,
     SHObjectProperties, SHOpenFolderAndSelectItems, SHParseDisplayName, SetWindowSubclass,
-    ShellWindows, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, CSIDL_DESKTOP, GCS_VERBW,
-    SHOP_FILEPATH, SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+    ShellWindows, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, CSIDL_DESKTOP, GCS_VERBA,
+    GCS_VERBW, SHOP_FILEPATH, SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP,
+    SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, PostMessageW, SetForegroundWindow, TrackPopupMenuEx,
@@ -139,7 +140,9 @@ pub fn copy_text(owner: HWND, text: &str) -> Result<(), ActionError> {
         if opened.is_ok() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10 * (i + 1)));
+        if i + 1 < ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(10 * (i + 1)));
+        }
     }
     opened.map_err(clipboard_error)?;
 
@@ -275,10 +278,10 @@ unsafe extern "system" fn menu_subclass_proc(
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
-/// 读取命令的标准动词名（如 `open`）。很多菜单项没有动词，返回 `None`。
+/// 读取命令的标准动词名（如 `open`）。优先宽字符 `GCS_VERBW`，失败时回退 ANSI `GCS_VERBA`。
 fn command_verb(menu: &IContextMenu, offset: usize) -> Option<String> {
     let mut buf = [0u16; 64];
-    unsafe {
+    if unsafe {
         menu.GetCommandString(
             offset,
             GCS_VERBW,
@@ -287,9 +290,26 @@ fn command_verb(menu: &IContextMenu, offset: usize) -> Option<String> {
             buf.len() as u32,
         )
     }
+    .is_ok()
+    {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len > 0 {
+            return Some(String::from_utf16_lossy(&buf[..len]));
+        }
+    }
+    let mut abuf = [0u8; 64];
+    unsafe {
+        menu.GetCommandString(
+            offset,
+            GCS_VERBA,
+            None,
+            PSTR(abuf.as_mut_ptr()),
+            abuf.len() as u32,
+        )
+    }
     .ok()?;
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..len]))
+    let len = abuf.iter().position(|&c| c == 0).unwrap_or(abuf.len());
+    (len > 0).then(|| String::from_utf8_lossy(&abuf[..len]).into_owned())
 }
 
 /// 在屏幕坐标 `(x, y)` 弹出系统右键菜单并执行用户选择的命令。
