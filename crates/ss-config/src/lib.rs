@@ -274,9 +274,8 @@ pub struct PopupColors {
 
 impl Default for PopupColors {
     fn default() -> Self {
-        // 方案 B 浅色克制极浅微底色（COLORREF 0x00BBGGRR）：
-        // 已打开 #EFF4FF、收藏 #FFF8EA、最近打开 #EFF9F3
-        Self { enabled: true, open: 0x00FFF4EF, favorite: 0x00EAF8FF, recent: 0x00F3F9EF }
+        // 暖纸底色。已打开 #FCF8EF、收藏 #FBF3E5、最近打开 #F4F5EB。
+        Self { enabled: true, open: 0x00EFF8FC, favorite: 0x00E5F3FB, recent: 0x00EBF5F4 }
     }
 }
 

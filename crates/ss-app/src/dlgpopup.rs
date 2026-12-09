@@ -1,7 +1,6 @@
-//! 保存/打开对话框下方的快选浮窗（方案 B 极净浅色 · 纯自绘平滑列表）。
+//! 保存/打开对话框下方的目录簿。按来源分节，名称与路径分两行显示。
 //!
-//! - 淘汰原生 LISTBOX，使用纯自绘双缓冲列表：支持悬停高亮、现代细圆角滚动条、
-//!   右上柔和来源胶囊与克制极浅微底色（兼容设置里的自定义三色与开关）。
+//! - 自绘双缓冲列表，支持分组底色、滚动和完整路径提示。
 //! - 无边框置顶、`WS_EX_NOACTIVATE`（点击不抢对话框焦点）。
 //! - 对话框跳转迁至专有 STA 后台线程执行并复用 UIA 对象，彻底避免目标程序卡顿时冻结主线程。
 
@@ -13,7 +12,8 @@ use std::sync::OnceLock;
 
 use ss_shell::NavError;
 use ss_ui_model::{
-    initial_entries, leaf_of, mark_dead, merge_open, scroll_from_thumb, scroll_thumb,
+    initial_entries, leaf_of, mark_dead, merge_open, popup_group_heads, popup_parent_hints,
+    scroll_from_thumb, scroll_thumb,
     without_loading, EntrySource, ListGeometry, PopupEntry,
 };
 use windows::core::{w, PCWSTR, PWSTR};
@@ -98,9 +98,10 @@ fn ensure_nav_worker() {
 }
 
 /// 逻辑尺寸（96 DPI）。
-const ITEM_H: i32 = 58;
+const ITEM_H: i32 = 42;
+const GROUP_H: i32 = 22;
 const INSET: i32 = 8;
-const HEAD_H: i32 = 22;
+const HEAD_H: i32 = 26;
 const NOTICE_H: i32 = 30;
 const MAX_WIDTH: i32 = 580;
 const MAX_VISIBLE_ROWS: i32 = 6;
@@ -118,6 +119,9 @@ struct Popup {
     hwnd: HWND,
     dialog: HWND,
     entries: Vec<PopupEntry>,
+    pending_entries: Option<Vec<PopupEntry>>,
+    group_heads: [i32; 3],
+    parent_hints: Vec<String>,
     /// 上次读到的已打开文件夹，下次显示时先用它，避免列表跳动。
     open_cache: Vec<String>,
     colors: ss_config::PopupColors,
@@ -128,14 +132,23 @@ struct Popup {
     notice: Option<String>,
     font_name: HFONT,
     font_path: HFONT,
-    font_pill: HFONT,
+    font_group: HFONT,
+    font_title: HFONT,
     item_h: i32,
     dpi: i32,
     rounded_by_system: bool,
     scroll_y: f32,
     hover: i32,
     active: i32,
+    pressed_path: Option<String>,
     drag_grab: Option<i32>,
+}
+
+impl Popup {
+    /// 后台状态更新基于最近一次快照，避免覆盖为了鼠标交互而延迟显示的目录。
+    fn latest_entries(&self) -> &[PopupEntry] {
+        self.pending_entries.as_deref().unwrap_or(&self.entries)
+    }
 }
 
 thread_local! {
@@ -151,13 +164,14 @@ fn sc(v: i32) -> i32 {
     v * dpi / 96
 }
 
-fn make_fonts(dpi: i32) -> (HFONT, HFONT, HFONT) {
+fn make_fonts(dpi: i32) -> (HFONT, HFONT, HFONT, HFONT) {
     let s = |v: i32| v * dpi / 96;
     unsafe {
         (
             paint::ui_font(s(14), 600),
             paint::ui_font(s(12), 400),
             paint::ui_font(s(11), 600),
+            paint::heading_font(s(16), 600),
         )
     }
 }
@@ -193,7 +207,7 @@ pub fn init() -> windows::core::Result<()> {
         )?;
 
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        let (font_name, font_path, font_pill) = make_fonts(dpi);
+        let (font_name, font_path, font_group, font_title) = make_fonts(dpi);
         let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_WIN95_CLASSES,
@@ -220,6 +234,9 @@ pub fn init() -> windows::core::Result<()> {
                 hwnd,
                 dialog: HWND(std::ptr::null_mut()),
                 entries: Vec::new(),
+                pending_entries: None,
+                group_heads: [-1; 3],
+                parent_hints: Vec::new(),
                 open_cache: Vec::new(),
                 colors: ss_config::PopupColors::default(),
                 tooltip,
@@ -227,13 +244,15 @@ pub fn init() -> windows::core::Result<()> {
                 notice: None,
                 font_name,
                 font_path,
-                font_pill,
+                font_group,
+                font_title,
                 item_h: dpi * ITEM_H / 96,
                 dpi,
                 rounded_by_system,
                 scroll_y: 0.0,
                 hover: -1,
                 active: -1,
+                pressed_path: None,
                 drag_grab: None,
             });
         });
@@ -264,17 +283,17 @@ fn list_area(hwnd: HWND) -> RECT {
     }
 }
 
-fn list_geometry(hwnd: HWND) -> ListGeometry {
+fn list_geometry(hwnd: HWND) -> ListGeometry<3> {
     let area = list_area(hwnd);
     POPUP.with(|c| {
         c.borrow()
             .as_ref()
             .map(|p| {
-                ListGeometry::plain(
-                    p.entries.len() as i32,
-                    p.item_h,
-                    (area.bottom - area.top).max(0),
-                )
+                ListGeometry {
+                    heads: p.group_heads,
+                    header_h: GROUP_H * p.dpi / 96,
+                    ..ListGeometry::plain(p.entries.len() as i32, p.item_h, area.bottom - area.top)
+                }
             })
             .unwrap_or(ListGeometry::plain(0, ITEM_H, 0))
     })
@@ -282,13 +301,13 @@ fn list_geometry(hwnd: HWND) -> ListGeometry {
 
 fn index_at_point(hwnd: HWND, x: i32, y: i32) -> i32 {
     let area = list_area(hwnd);
-    if x < area.left || x >= area.right || y < area.top || y >= area.bottom {
+    let geom = list_geometry(hwnd);
+    let right = if geom.max_scroll() > 0.0 { area.right - sc(12) } else { area.right };
+    if x < area.left || x >= right || y < area.top || y >= area.bottom {
         return -1;
     }
     let scroll_y = POPUP.with(|c| c.borrow().as_ref().map_or(0.0, |p| p.scroll_y));
-    list_geometry(hwnd)
-        .index_at(y - area.top, scroll_y)
-        .unwrap_or(-1)
+    geom.index_at(y - area.top, scroll_y).unwrap_or(-1)
 }
 
 /// 每行注册独立提示区域，悬停可查看完整名称与路径。
@@ -340,25 +359,27 @@ fn rebuild_tooltips() {
 }
 
 fn update_tooltip_rects() {
-    let Some((tooltip, hwnd, count, item_h, scroll_y)) = POPUP.with(|c| {
+    let Some((tooltip, hwnd, count, scroll_y)) = POPUP.with(|c| {
         c.borrow()
             .as_ref()
-            .map(|p| (p.tooltip, p.hwnd, p.tooltip_text.len(), p.item_h, p.scroll_y))
+            .map(|p| (p.tooltip, p.hwnd, p.tooltip_text.len(), p.scroll_y))
     }) else {
         return;
     };
     let area = list_area(hwnd);
+    let geom = list_geometry(hwnd);
+    let right = if geom.max_scroll() > 0.0 { area.right - sc(12) } else { area.right };
     let sy = scroll_y as i32;
     for i in 0..count {
-        let top = area.top + i as i32 * item_h - sy;
-        let bottom = top + item_h;
+        let top = area.top + geom.row_top(i as i32) - sy;
+        let bottom = top + geom.item_h;
         let rect = if bottom <= area.top || top >= area.bottom {
             RECT::default()
         } else {
             RECT {
                 left: area.left,
                 top: top.max(area.top),
-                right: area.right,
+                right,
                 bottom: bottom.min(area.bottom),
             }
         };
@@ -382,13 +403,31 @@ fn set_entries(entries: Vec<PopupEntry>) {
         let Some(p) = b.as_mut() else {
             return false;
         };
+        let reordered = p.entries.len() != entries.len() || p.entries.iter().zip(&entries)
+            .any(|(a, b)| a.source != b.source || a.path != b.path);
+        if reordered && (p.hover >= 0 || p.pressed_path.is_some() || p.drag_grab.is_some()) {
+            // 后台读出的新分组会推移鼠标下方的目录，交互结束后再切换布局。
+            for e in &mut p.entries {
+                if let Some(updated) = entries.iter().find(|new| new.path == e.path) {
+                    e.dead = updated.dead;
+                }
+            }
+            p.pending_entries = Some(entries);
+            unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+            return false;
+        }
+        p.pending_entries = None;
         if p.entries == entries {
             return false;
         }
-        p.entries = entries;
-        if p.active >= p.entries.len() as i32 {
-            p.active = -1;
+        if reordered {
+            p.active = usize::try_from(p.active).ok().and_then(|i| p.entries.get(i))
+                .and_then(|old| entries.iter().position(|new| old.path.eq_ignore_ascii_case(&new.path)))
+                .map_or(-1, |i| i as i32);
+            p.group_heads = popup_group_heads(&entries);
+            p.parent_hints = popup_parent_hints(&entries);
         }
+        p.entries = entries;
         true
     });
     if !changed {
@@ -397,6 +436,18 @@ fn set_entries(entries: Vec<PopupEntry>) {
     clamp_scroll(hwnd);
     rebuild_tooltips();
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
+fn flush_idle_entries() {
+    let pending = POPUP.with(|c| c.borrow_mut().as_mut().and_then(|p| {
+        if p.hover < 0 && p.pressed_path.is_none() && p.drag_grab.is_none() {
+            p.pending_entries.take()
+        } else { None }
+    }));
+    if let Some(entries) = pending {
+        set_entries(entries);
+        relayout();
+    }
 }
 
 fn clamp_scroll(hwnd: HWND) {
@@ -418,7 +469,7 @@ pub fn show_for(dialog: HWND) {
         c.borrow()
             .as_ref()
             .map_or((false, Vec::new(), Vec::new()), |p| {
-                (p.dialog == dialog, p.open_cache.clone(), p.entries.clone())
+                (p.dialog == dialog, p.open_cache.clone(), p.latest_entries().to_vec())
             })
     });
     let favorites = if s.popup_show_favorites {
@@ -458,6 +509,9 @@ pub fn show_for(dialog: HWND) {
                 p.scroll_y = 0.0;
                 p.hover = -1;
                 p.active = -1;
+                p.pressed_path = None;
+                p.drag_grab = None;
+                p.pending_entries = None;
             }
         }
     });
@@ -527,7 +581,7 @@ fn on_open_folders(open: Vec<String>) {
             } else {
                 &[]
             };
-            merge_open(&p.entries, visible_open, &favorites, &recent)
+            merge_open(p.latest_entries(), visible_open, &favorites, &recent)
         })
     });
     let Some(merged) = merged else {
@@ -544,7 +598,7 @@ fn on_open_folders(open: Vec<String>) {
 fn on_dead_paths(dead: Vec<String>) {
     let updated = POPUP.with(|c| {
         c.borrow().as_ref().map(|p| {
-            let mut e = p.entries.clone();
+            let mut e = p.latest_entries().to_vec();
             mark_dead(&mut e, &dead);
             e
         })
@@ -572,7 +626,7 @@ fn on_nav_done(outcome: NavOutcome) {
             if matches!(e, NavError::DirectoryNotFound) {
                 let updated = POPUP.with(|c| {
                     c.borrow().as_ref().map(|p| {
-                        let mut list = p.entries.clone();
+                        let mut list = p.latest_entries().to_vec();
                         for item in &mut list {
                             if item.path.eq_ignore_ascii_case(&outcome.path) {
                                 item.dead = true;
@@ -605,19 +659,21 @@ fn reposition(dialog: HWND, hwnd: HWND) {
         if GetWindowRect(dialog, &mut r).is_err() {
             return;
         }
-        let (count, item_h, has_notice, by_system) = POPUP.with(|c| {
+        let (has_notice, by_system) = POPUP.with(|c| {
             c.borrow()
                 .as_ref()
-                .map(|p| (p.entries.len().max(1) as i32, p.item_h, p.notice.is_some(), p.rounded_by_system))
-                .unwrap_or((1, ITEM_H, false, false))
+                .map(|p| (p.notice.is_some(), p.rounded_by_system))
+                .unwrap_or_default()
         });
-        let w = (r.right - r.left).clamp(sc(340), sc(MAX_WIDTH));
+        let mut w = (r.right - r.left).clamp(sc(300), sc(MAX_WIDTH));
         let notice_h = if has_notice { sc(NOTICE_H + 4) } else { 0 };
         let inset = sc(INSET);
         let head_h = sc(HEAD_H);
-        let rows = count.min(MAX_VISIBLE_ROWS);
+        let geom = list_geometry(hwnd);
+        let rows = geom.count.clamp(1, MAX_VISIBLE_ROWS);
         let chrome_h = inset * 2 + head_h + notice_h;
-        let mut h = rows * item_h + chrome_h;
+        let through_row = |n| chrome_h + geom.row_top(n - 1) + geom.item_h;
+        let mut h = through_row(rows);
 
         let mut x = r.left + (r.right - r.left - w) / 2;
         let mut y = r.bottom + sc(4);
@@ -629,6 +685,8 @@ fn reposition(dialog: HWND, hwnd: HWND) {
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             let wr = mi.rcWork;
+            w = w.min((wr.right - wr.left).max(1));
+            x = r.left + (r.right - r.left - w) / 2;
             let work_h = (wr.bottom - wr.top).max(1);
             let gap = sc(4);
             let below = (wr.bottom - r.bottom - gap).clamp(0, work_h);
@@ -638,18 +696,19 @@ fn reposition(dialog: HWND, hwnd: HWND) {
             } else if above >= h {
                 y = r.top - gap - h;
             } else {
-                let below_rows = ((below - chrome_h).max(0) / item_h).min(rows);
-                let above_rows = ((above - chrome_h).max(0) / item_h).min(rows);
+                let fitting = |room| (1..=rows).rev().find(|&n| through_row(n) <= room).unwrap_or(0);
+                let below_rows = fitting(below);
+                let above_rows = fitting(above);
                 let visible_rows = below_rows.max(above_rows);
                 if visible_rows > 0 {
-                    h = visible_rows * item_h + chrome_h;
+                    h = through_row(visible_rows);
                     y = if below_rows >= above_rows {
                         r.bottom + gap
                     } else {
                         r.top - gap - h
                     };
                 } else {
-                    h = (item_h + chrome_h).min(work_h);
+                    h = through_row(1).min(work_h);
                 }
             }
             y = y.clamp(wr.top, (wr.bottom - h).max(wr.top));
@@ -715,6 +774,8 @@ pub fn hide() {
                 p.dialog = HWND(std::ptr::null_mut());
                 p.hover = -1;
                 p.drag_grab = None;
+                p.pressed_path = None;
+                p.pending_entries = None;
             }
         });
     }
@@ -836,18 +897,18 @@ fn readable_on(bg: u32, preferred: u32) -> u32 {
     if (bg_l.max(fg_l) + 0.05) / (bg_l.min(fg_l) + 0.05) >= 4.5 {
         preferred
     } else if bg_l > 0.179 {
-        0x002A_170F
+        0x0000_0000
     } else {
         0x00FF_FFFF
     }
 }
 
-/// 生成路径内嵌浅色带：把卡片底色向纯白提亮柔和过渡。
-fn path_band_color(row: u32, surface: u32) -> u32 {
-    let ch = |shift: u32| {
-        ((((row >> shift) & 0xff) + 3 * ((surface >> shift) & 0xff)) / 4) << shift
+/// 保留用户底色，叠入四分之一的悬停或选中颜色。
+fn tinted(base: u32, tint: u32) -> u32 {
+    let channel = |shift: u32| {
+        ((3 * ((base >> shift) & 0xff) + ((tint >> shift) & 0xff)) / 4) << shift
     };
-    ch(0) | ch(8) | ch(16)
+    channel(0) | channel(8) | channel(16)
 }
 
 unsafe fn paint_popup(hwnd: HWND) {
@@ -858,244 +919,115 @@ unsafe fn paint_popup(hwnd: HWND) {
     let t = theme::current();
     let area = list_area(hwnd);
     let g = list_geometry(hwnd);
+    let text_flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
 
-    let snapshot = POPUP.with(|c| {
-        c.borrow().as_ref().map(|p| {
-            (
-                p.entries.clone(),
-                p.colors,
-                p.notice.clone(),
-                p.font_name,
-                p.font_path,
-                p.font_pill,
-                p.scroll_y,
-                p.hover,
-                p.active,
-                p.rounded_by_system,
-            )
-        })
-    });
-
-    paint::buffered(hdc, rc, |mem, lrc| unsafe {
-        paint::fill_rect(mem, lrc, t.shell_bg);
-        SetBkMode(mem, TRANSPARENT);
-        let Some((entries, colors, notice, fn_name, fn_path, fn_pill, scroll_y, hover, active, by_sys)) = snapshot else {
-            return;
-        };
-
-        // Win10 下绘制 1px 柔和圆角外框（Win11 由 DWM 接管）
-        if !by_sys {
-            paint::round_rect(mem, lrc, sc(10), t.shell_bg, Some(t.border_strong), t.shell_bg);
-        }
-
-        let inset = sc(INSET);
-        // 顶部精简标题提示行
-        let head_rc = RECT {
-            left: inset + sc(4),
-            top: inset,
-            right: lrc.right - inset - sc(4),
-            bottom: inset + sc(HEAD_H),
-        };
-        let mut hl = head_rc;
-        draw_text(
-            mem,
-            "快捷跳转位置 · 单击切换目录",
-            &mut hl,
-            t.path_fg,
-            fn_pill,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
-        let mut hr = head_rc;
-        draw_text(
-            mem,
-            "右键管理收藏",
-            &mut hr,
-            t.path_fg,
-            fn_pill,
-            windows::Win32::Graphics::Gdi::DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
-
-        // 错误提示横幅（如果有）
-        if let Some(ref text) = notice {
-            let band = RECT {
-                left: inset,
-                top: inset + sc(HEAD_H),
-                right: lrc.right - inset,
-                bottom: inset + sc(HEAD_H + NOTICE_H),
+    POPUP.with(|cell| {
+        let state = cell.borrow();
+        let Some(p) = state.as_ref() else { return };
+        paint::buffered(hdc, rc, |mem, lrc| unsafe {
+            paint::fill_rect(mem, lrc, t.bg);
+            SetBkMode(mem, TRANSPARENT);
+            if !p.rounded_by_system {
+                paint::round_rect(mem, lrc, sc(6), t.bg, Some(t.border_strong), t.bg);
+            }
+            let inset = sc(INSET);
+            let mut heading = RECT {
+                left: inset + sc(4), top: inset,
+                right: lrc.right - inset - sc(4), bottom: inset + sc(HEAD_H),
             };
-            paint::round_rect(mem, band, sc(7), t.err_bg, Some(t.err), t.shell_bg);
-            let mut tr = RECT {
-                left: band.left + sc(10),
-                right: band.right - sc(10),
-                ..band
-            };
-            draw_text(
-                mem,
-                text,
-                &mut tr,
-                t.err,
-                fn_path,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-        }
+            draw_text(mem, "目录簿", &mut heading, t.fg, p.font_title, text_flags);
+            let count = p.entries.iter().filter(|e| e.source != EntrySource::Loading).count();
+            draw_text(mem, &format!("{count} 个位置"), &mut heading, t.path_fg, p.font_path,
+                windows::Win32::Graphics::Gdi::DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            if let Some(text) = &p.notice {
+                let band = RECT {
+                    left: inset, top: inset + sc(HEAD_H),
+                    right: lrc.right - inset, bottom: inset + sc(HEAD_H + NOTICE_H),
+                };
+                paint::round_rect(mem, band, sc(4), t.err_bg, Some(t.err), t.bg);
+                let mut msg = RECT { left: band.left + sc(8), right: band.right - sc(8), ..band };
+                draw_text(mem, text, &mut msg, t.err, p.font_path, text_flags | DT_END_ELLIPSIS);
+            }
 
-        // 是否需要给细滚动条留出右侧呼吸空间
-        let thumb = scroll_thumb(g.total(), g.view_h, scroll_y, sc(26));
-        let card_right = if thumb.is_some() {
-            area.right - sc(10)
-        } else {
-            area.right
-        };
-
-        let sy = scroll_y as i32;
-        paint::clipped(mem, area, || {
-            if let Some((first, last)) = g.visible(scroll_y) {
+            let thumb = scroll_thumb(g.total(), g.view_h, p.scroll_y, sc(26));
+            let right = area.right - if thumb.is_some() { sc(12) } else { 0 };
+            let origin = area.top - p.scroll_y as i32;
+            paint::clipped(mem, area, || {
+                for (index, label) in g.heads.iter().zip(["已打开", "收藏", "最近打开"]) {
+                    if *index < 0 { continue; }
+                    let bottom = origin + g.row_top(*index);
+                    let top = bottom - g.header_h;
+                    if bottom <= area.top || top >= area.bottom { continue; }
+                    paint::fill_rect(mem, RECT {left: area.left, top, right, bottom: top + sc(1).max(1)}, t.border);
+                    let mut hr = RECT { left: area.left + sc(4), top: top + sc(2), right, bottom };
+                    draw_text(mem, label, &mut hr, t.path_fg, p.font_group, text_flags);
+                }
+                let Some((first, last)) = g.visible(p.scroll_y) else { return };
                 for i in first..=last {
-                    let Some(entry) = entries.get(i as usize) else {
-                        continue;
-                    };
-                    let y = area.top + g.row_top(i) - sy;
-                    // 只绘制至少部分位于 list_area 内的行
-                    if y + g.item_h <= area.top || y >= area.bottom {
-                        continue;
-                    }
-                    let card = RECT {
-                        left: area.left,
-                        top: y + sc(2),
-                        right: card_right,
-                        bottom: y + g.item_h - sc(3),
-                    };
+                    let entry = &p.entries[i as usize];
+                    let top = origin + g.row_top(i);
+                    let row = RECT { left: area.left, top, right, bottom: top + g.item_h - sc(1) };
+                    let pad = sc(8);
+                    let mut text_row = RECT { left: row.left + pad, right: row.right - pad, ..row };
                     if entry.source == EntrySource::Loading {
-                        paint::round_rect(mem, card, sc(8), t.bg, Some(t.border), t.shell_bg);
-                        let mut lr = RECT {
-                            left: card.left + sc(12),
-                            right: card.right - sc(12),
-                            ..card
-                        };
-                        draw_text(
-                            mem,
-                            "正在读取已打开的资源管理器文件夹…",
-                            &mut lr,
-                            t.path_fg,
-                            fn_path,
-                            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-                        );
+                        draw_text(mem, "正在读取已打开的文件夹…", &mut text_row, t.path_fg,
+                            p.font_path, text_flags | DT_END_ELLIPSIS);
                         continue;
                     }
-
-                    let is_hover = i == hover && !entry.dead;
-                    let is_active = i == active && !entry.dead;
-                    let base_bg = if entry.dead {
+                    let base = if entry.dead {
                         t.alt_bg
-                    } else if !colors.enabled {
-                        t.bg
-                    } else {
+                    } else if p.colors.enabled {
                         match entry.source {
-                            EntrySource::Open => colors.open,
-                            EntrySource::Favorite => colors.favorite,
-                            EntrySource::Recent => colors.recent,
+                            EntrySource::Open => p.colors.open,
+                            EntrySource::Favorite => p.colors.favorite,
+                            EntrySource::Recent => p.colors.recent,
                             EntrySource::Loading => t.bg,
                         }
-                    };
-                    let row_bg = if is_hover {
-                        // 悬停时柔和混合一点选中微蓝，保持自定义色相同时给足交互反馈
-                        if !colors.enabled { t.hover_bg } else { path_band_color(t.sel_bg, base_bg) }
-                    } else {
-                        base_bg
-                    };
-                    let border_col = if is_hover || is_active {
-                        Some(t.accent)
-                    } else {
-                        Some(t.border)
-                    };
-                    paint::round_rect(mem, card, sc(8), row_bg, border_col, t.shell_bg);
-
-                    let pad = sc(10);
-                    let (source, pill_bg, pill_fg) = match (entry.source, entry.dead) {
-                        (EntrySource::Favorite, true) => ("收藏 · 已失效", t.pill_dead_bg, t.pill_dead_fg),
-                        (_, true) => ("已失效", t.pill_dead_bg, t.pill_dead_fg),
-                        (EntrySource::Open, false) => ("已打开", t.pill_open_bg, t.pill_open_fg),
-                        (EntrySource::Favorite, false) => ("收藏", t.pill_fav_bg, t.pill_fav_fg),
-                        (EntrySource::Recent, false) => ("最近打开", t.pill_recent_bg, t.pill_recent_fg),
-                        (EntrySource::Loading, false) => ("", t.alt_bg, t.path_fg),
-                    };
-
-                    // 右上柔和来源胶囊
-                    let pill_text_w = measure_in(mem, fn_pill, source);
-                    let pill_w = pill_text_w + sc(14);
-                    let pill_h = sc(18);
-                    let pill_rc = RECT {
-                        left: card.right - pad - pill_w,
-                        top: card.top + sc(5),
-                        right: card.right - pad,
-                        bottom: card.top + sc(5) + pill_h,
-                    };
-                    paint::round_rect(mem, pill_rc, pill_h / 2, pill_bg, None, row_bg);
-                    let mut pr = pill_rc;
-                    draw_text(
-                        mem,
-                        source,
-                        &mut pr,
-                        pill_fg,
-                        fn_pill,
-                        windows::Win32::Graphics::Gdi::DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                    );
-
-                    // 左上文件夹名称（粗体高对比）
-                    let name_fg = readable_on(row_bg, if entry.dead { t.path_fg } else { t.fg });
-                    let mut r1 = RECT {
-                        left: card.left + pad,
-                        top: card.top + sc(4),
-                        right: pill_rc.left - sc(8),
-                        bottom: card.top + sc(25),
-                    };
-                    draw_text(
-                        mem,
-                        leaf_of(&entry.path),
-                        &mut r1,
-                        name_fg,
-                        fn_name,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-                    );
-
-                    // 下方浅色路径带，长路径从中间省略。
-                    let band = RECT {
-                        left: card.left + pad,
-                        top: card.top + sc(28),
-                        right: card.right - pad,
-                        bottom: card.bottom - sc(5),
-                    };
-                    let band_bg = path_band_color(row_bg, t.bg);
-                    paint::round_rect(mem, band, sc(4), band_bg, None, row_bg);
-                    let mut r2 = RECT {
-                        left: band.left + sc(6),
-                        right: band.right - sc(6),
-                        ..band
-                    };
-                    draw_text(
-                        mem,
-                        &entry.path,
-                        &mut r2,
-                        readable_on(band_bg, t.path_fg),
-                        fn_path,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_PATH_ELLIPSIS,
-                    );
+                    } else { t.bg };
+                    let active = p.active == i && !entry.dead;
+                    let bg = if active { tinted(base, t.accent) }
+                        else if p.hover == i && !entry.dead { tinted(base, t.sel_bg) }
+                        else { base };
+                    if bg != t.bg || active {
+                        paint::round_rect(mem, row, sc(3), bg, active.then_some(t.accent), t.bg);
+                    }
+                    let mut name_rc = RECT { top: top + sc(2), bottom: top + sc(22), ..text_row };
+                    if entry.dead {
+                        let label = "已失效";
+                        let width = measure_in(mem, p.font_group, label);
+                        let mut msg = RECT {left: name_rc.right - width, ..name_rc};
+                        draw_text(mem, label, &mut msg, readable_on(bg, t.path_fg), p.font_group, text_flags);
+                        name_rc.right = msg.left - sc(5);
+                    }
+                    let hint = &p.parent_hints[i as usize];
+                    if !hint.is_empty() {
+                        let hint_room = (name_rc.right - name_rc.left) / 2;
+                        let mut prefix = RECT {
+                            right: name_rc.left + measure_in(mem, p.font_name, hint).min(hint_room), ..name_rc
+                        };
+                        draw_text(mem, hint, &mut prefix, readable_on(bg, t.accent),
+                            p.font_name, text_flags | DT_END_ELLIPSIS);
+                        name_rc.left = prefix.right + sc(5);
+                        let mut slash = RECT { right: name_rc.left + sc(8), ..name_rc };
+                        draw_text(mem, "/", &mut slash, readable_on(bg, t.path_fg), p.font_path, text_flags);
+                        name_rc.left = slash.right + sc(4);
+                    }
+                    draw_text(mem, leaf_of(&entry.path), &mut name_rc,
+                        readable_on(bg, if entry.dead { t.path_fg } else { t.fg }), p.font_name,
+                        text_flags | DT_END_ELLIPSIS);
+                    let mut path_rc = RECT { top: top + sc(22), ..text_row };
+                    draw_text(mem, &entry.path, &mut path_rc, readable_on(bg, t.path_fg),
+                        p.font_path, text_flags | DT_PATH_ELLIPSIS);
                 }
+            });
+
+            if let Some((top, h)) = thumb {
+                let sw = sc(5);
+                let left = area.right - sw - sc(1);
+                let bar = RECT { left, top: area.top + top, right: left + sw, bottom: area.top + top + h };
+                paint::round_rect(mem, bar, sw, t.thumb, None, t.bg);
             }
         });
-
-        // 现代细圆角滚动条
-        if let Some((top, h)) = thumb {
-            let sw = sc(5);
-            let sx = area.right - sw - sc(1);
-            let tr = RECT {
-                left: sx,
-                top: area.top + top + sc(2),
-                right: sx + sw,
-                bottom: area.top + top + h - sc(2),
-            };
-            paint::round_rect(mem, tr, sw, t.thumb, None, t.shell_bg);
-        }
     });
     let _ = EndPaint(hwnd, &ps);
 }
@@ -1169,7 +1101,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp.0 == LOADING_TIMER => {
             let _ = KillTimer(Some(hwnd), LOADING_TIMER);
-            let rest = POPUP.with(|c| c.borrow().as_ref().map(|p| without_loading(&p.entries)));
+            let rest = POPUP.with(|c| c.borrow().as_ref().map(|p|
+                without_loading(p.latest_entries())));
             if let Some(rest) = rest {
                 if rest.is_empty() {
                     hide();
@@ -1201,20 +1134,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
             let idx = index_at_point(hwnd, x, y);
-            if idx >= 0 {
-                click_entry(idx);
+            if let Some(entry) = usize::try_from(idx).ok().and_then(entry_at) {
+                if !entry.path.is_empty() {
+                    POPUP.with(|c| {
+                        if let Some(p) = c.borrow_mut().as_mut() { p.pressed_path = Some(entry.path); }
+                    });
+                    SetCapture(hwnd);
+                }
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let dragging = POPUP.with(|c| {
-                c.borrow_mut()
-                    .as_mut()
-                    .is_some_and(|p| p.drag_grab.take().is_some())
+            let (dragging, pressed) = POPUP.with(|c| {
+                c.borrow_mut().as_mut().map(|p| (p.drag_grab.take().is_some(), p.pressed_path.take()))
+                    .unwrap_or_default()
             });
-            if dragging {
+            if dragging || pressed.is_some() {
+                let (x, y) = xy(lp);
+                let idx = index_at_point(hwnd, x, y);
+                if let Some(path) = pressed {
+                    if usize::try_from(idx).ok().and_then(entry_at)
+                        .is_some_and(|e| e.path.eq_ignore_ascii_case(&path)) {
+                        click_entry(idx);
+                    }
+                }
                 let _ = ReleaseCapture();
             }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            POPUP.with(|c| {
+                if let Some(p) = c.borrow_mut().as_mut() {
+                    p.drag_grab = None;
+                    p.pressed_path = None;
+                }
+            });
+            flush_idle_entries();
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1257,19 +1212,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if changed {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
+            flush_idle_entries();
             LRESULT(0)
         }
         WM_DPICHANGED => {
             let dpi = ((wp.0 & 0xFFFF) as i32).max(96);
-            let (font_name, font_path, font_pill) = make_fonts(dpi);
+            let (font_name, font_path, font_group, font_title) = make_fonts(dpi);
             let item_h = dpi * ITEM_H / 96;
             let old = POPUP.with(|c| {
                 c.borrow_mut().as_mut().map(|p| {
-                    let old = [p.font_name, p.font_path, p.font_pill];
+                    let old = [p.font_name, p.font_path, p.font_group, p.font_title];
                     let old_dpi = p.dpi.max(1);
                     p.font_name = font_name;
                     p.font_path = font_path;
-                    p.font_pill = font_pill;
+                    p.font_group = font_group;
+                    p.font_title = font_title;
                     p.item_h = item_h;
                     p.scroll_y = p.scroll_y * dpi as f32 / old_dpi as f32;
                     p.dpi = dpi;

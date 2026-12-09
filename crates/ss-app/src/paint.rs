@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
@@ -488,26 +488,20 @@ pub fn measure(font: HFONT, s: &str) -> i32 {
 
 /// 界面文字字体：使用 Microsoft YaHei UI，确保中文与英文、数字混排基线对齐且清晰锐利。
 pub unsafe fn ui_font(px: i32, weight: i32) -> HFONT {
-    CreateFontW(
-        -px,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY,
-        0,
-        w!("Microsoft YaHei UI"),
-    )
+    text_font(px, weight, w!("Microsoft YaHei UI"))
+}
+
+/// 目录簿和设置分组标题使用宋体，与正文区分。
+pub unsafe fn heading_font(px: i32, weight: i32) -> HFONT {
+    text_font(px, weight, w!("SimSun"))
 }
 
 /// 等宽字体（用于快捷键胶囊、代码语法提示与数值对齐）。
 pub unsafe fn mono_font(px: i32, weight: i32) -> HFONT {
+    text_font(px, weight, w!("Consolas"))
+}
+
+unsafe fn text_font(px: i32, weight: i32, face: PCWSTR) -> HFONT {
     CreateFontW(
         -px,
         0,
@@ -522,7 +516,7 @@ pub unsafe fn mono_font(px: i32, weight: i32) -> HFONT {
         CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY,
         0,
-        w!("Consolas"),
+        face,
     )
 }
 

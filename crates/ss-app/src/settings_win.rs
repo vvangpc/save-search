@@ -1,7 +1,6 @@
-//! 设置窗口（方案 B 极净浅色：顶部分段 Tab + 圆角分组卡片 + 现代滑动 Toggle 开关）。
+//! 设置窗口：左侧目录、右侧分组表单，窄窗口改用顶部导航。
 //!
-//! - 窗口分为三段：固定顶部分段导航栏（索引磁盘 / 搜索 / 快选与收藏）、
-//!   可滚动圆角卡片内容区、固定底部保存/取消栏。
+//! - 表单滚动时，导航与保存/取消栏保持可见。
 //! - 磁盘卷列表通过后台线程异步读取，彻底避免休眠机械盘或故障读卡器卡住设置窗打开。
 //! - 收藏夹的排序和删除立即生效，其余设置在点击「保存」时统一校验并原子落盘。
 
@@ -29,7 +28,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+    TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -44,13 +43,14 @@ const WM_APP_SETTINGS_REFRESH: u32 = WM_APP + 41;
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// 逻辑尺寸（96 DPI）。
-const WINDOW_W: i32 = 648;
+const WINDOW_W: i32 = 720;
 const WINDOW_H: i32 = 620;
-const TOP_H: i32 = 54;
-const FOOT_H: i32 = 56;
+const NAV_W: i32 = 128;
+const WIDE_MIN: i32 = 580;
+const TOP_H: i32 = 48;
+const FOOT_H: i32 = 52;
 const SIDE: i32 = 18;
-const CARD_R: i32 = 10;
-const RADIUS: i32 = 6;
+const RADIUS: i32 = 4;
 const INPUT_H: i32 = 30;
 const ROW_H: i32 = 34;
 
@@ -63,7 +63,7 @@ const WS_CHILD_RAW: u32 = 0x4000_0000;
 const WS_VISIBLE_RAW: u32 = 0x1000_0000;
 const WS_CLIPCHILDREN_RAW: u32 = 0x0200_0000;
 
-/// 顶部分段 Tab。
+/// 设置目录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Drives,
@@ -114,8 +114,9 @@ enum Folders {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
     Tab(Tab),
+    Edit(usize),
     Flag(Flag),
-    Drive(usize),
+    Drive(char),
     Rebuild,
     Add(Folders),
     Remove(Folders, usize),
@@ -134,9 +135,27 @@ struct DriveRow {
     file_system: String,
     files: String,
     status: String,
-    healthy: bool,
+    status_color: StatusColor,
+    in_catalog: Option<bool>,
     indexable: bool,
     checked: bool,
+}
+
+#[derive(Clone, Copy)]
+enum StatusColor {
+    Neutral,
+    Ready,
+    Error,
+}
+
+impl StatusColor {
+    fn value(self, t: Theme) -> u32 {
+        match self {
+            Self::Neutral => t.path_fg,
+            Self::Ready => t.ok,
+            Self::Error => t.err,
+        }
+    }
 }
 
 /// 初始配置加上本次对话框内按盘符记录的修改。空配置表示全部固定盘。
@@ -218,7 +237,7 @@ unsafe fn make_fonts(dpi: i32) -> Fonts {
         semi: paint::ui_font(sc(13), 600),
         small: paint::ui_font(sc(12), 400),
         mono: paint::mono_font(sc(12), 400),
-        heading: paint::ui_font(sc(14), 600),
+        heading: paint::heading_font(sc(18), 600),
         icon: paint::icon_font(sc(11), 400),
     }
 }
@@ -235,6 +254,8 @@ struct SUi {
     /// 输入框：0 = 热键（Search 页）、1 = 结果上限（Search 页）、2 = 最近条数（Popup 页）。
     edits: [HWND; 3],
     tab: Tab,
+    initial: ss_config::Settings,
+    keyboard_focus: Option<Hit>,
     drives: Vec<DriveRow>,
     volumes_loading: bool,
     /// 后台卷列表首次返回时据此还原勾选态。
@@ -256,6 +277,7 @@ struct SUi {
     limit_hint: Option<String>,
     recent_hint: Option<String>,
     foot_hint: Option<String>,
+    foot_error: bool,
     fonts: Fonts,
     dpi: i32,
     scroll: i32,
@@ -267,6 +289,23 @@ struct SUi {
 }
 
 impl SUi {
+    fn modified(&self) -> bool {
+        let s = &self.initial;
+        !self.drive_selection.edits.is_empty()
+            || self.exclude != s.exclude_dirs
+            || self.presets != s.preset_folders
+            || self.hide_system != s.hide_system
+            || (self.autostart_edited && self.autostart != s.autostart)
+            || self.popup != s.popup_enabled
+            || self.show_favorites != s.popup_show_favorites
+            || self.show_recent != s.popup_show_recent
+            || self.show_open != s.popup_show_open
+            || self.popup_colors != s.popup_colors
+            || get_text(self.edits[0]) != s.hotkey
+            || get_text(self.edits[1]) != s.result_limit.to_string()
+            || get_text(self.edits[2]) != s.recent_max.to_string()
+    }
+
     fn flag_mut(&mut self, f: Flag) -> &mut bool {
         match f {
             Flag::HideSystem => &mut self.hide_system,
@@ -307,8 +346,10 @@ pub(crate) fn show_autostart_result(error: Option<&str>) -> bool {
         let Some(u) = state.as_mut() else { return false };
         if !u.autostart_edited {
             u.autostart = crate::autostart::displayed();
+            u.initial.autostart = u.autostart;
         }
         u.foot_hint = error.map(str::to_owned);
+        u.foot_error = error.is_some();
         true
     });
     if shown {
@@ -359,33 +400,23 @@ pub fn open() {
     let _ = unsafe { create() };
 }
 
-fn drive_status(v: &VolumeInfo, statuses: Option<&[DriveStatus]>) -> (String, bool) {
-    if !v.indexable {
-        let reason = v.reason.as_deref().unwrap_or("不支持");
-        return (reason.to_string(), false);
-    }
-    let Some(all) = statuses else {
-        return ("索引中".to_string(), true);
-    };
-    match all.iter().find(|s| s.letter == v.letter) {
-        None => ("未索引，重启后生效".to_string(), true),
-        Some(s) => match (&s.state, &s.last_error) {
-            (DriveState::Failed { reason }, _) => (format!("失败：{reason}"), false),
-            (DriveState::Ready, Some(e)) => (format!("已就绪，{e}"), false),
+fn drive_status(s: &DriveStatus) -> (String, StatusColor) {
+    match (&s.state, &s.last_error) {
+            (DriveState::Failed { reason }, _) => (format!("失败：{reason}"), StatusColor::Error),
+            (DriveState::Ready, Some(e)) => (format!("已就绪，{e}"), StatusColor::Error),
             (DriveState::Ready, None) => match crate::synced_secs_ago() {
-                Some(secs) if secs < 60 => (format!("已就绪 · {secs} 秒前更新"), true),
-                _ => ("已就绪".to_string(), true),
+                Some(secs) if secs < 60 => (format!("已就绪 · {secs} 秒前更新"), StatusColor::Ready),
+                _ => ("已就绪".to_string(), StatusColor::Ready),
             },
             (DriveState::Building { done, estimated }, _) => {
                 if let Some(percent) = done.saturating_mul(100).checked_div(*estimated) {
                     let pct = percent.min(99);
-                    (format!("建立索引中 {pct}%"), true)
+                    (format!("建立索引中 {pct}%"), StatusColor::Neutral)
                 } else {
-                    ("建立索引中".to_string(), true)
+                    ("建立索引中".to_string(), StatusColor::Neutral)
                 }
             }
-            (DriveState::Loading, _) => ("读取缓存中".to_string(), true),
-        },
+            (DriveState::Loading, _) => ("读取缓存中".to_string(), StatusColor::Neutral),
     }
 }
 
@@ -402,7 +433,16 @@ fn build_drive_rows(volumes: &[VolumeInfo], selection: &DriveSelection) -> Vec<D
     volumes
         .iter()
         .map(|v| {
-            let (status, healthy) = drive_status(v, statuses.as_deref());
+            let current = statuses.as_ref().and_then(|all| all.iter().find(|s| s.letter == v.letter));
+            let (status, status_color) = if !v.indexable {
+                (v.reason.clone().unwrap_or_else(|| "不支持索引".into()), StatusColor::Neutral)
+            } else if let Some(s) = current {
+                drive_status(s)
+            } else if statuses.is_none() {
+                ("正在检测索引".into(), StatusColor::Neutral)
+            } else {
+                ("未加入索引".into(), StatusColor::Neutral)
+            };
             let files = counts
                 .iter()
                 .find(|(l, _)| *l == v.letter)
@@ -421,7 +461,8 @@ fn build_drive_rows(volumes: &[VolumeInfo], selection: &DriveSelection) -> Vec<D
                 },
                 files,
                 status,
-                healthy,
+                status_color,
+                in_catalog: statuses.as_ref().map(|_| current.is_some()),
                 indexable: v.indexable,
                 checked: v.indexable && selection.checked(v.letter),
             }
@@ -448,20 +489,15 @@ fn quick_drive_rows(selection: &DriveSelection) -> Vec<DriveRow> {
                 .iter()
                 .find(|(l, _)| *l == s.letter)
                 .map_or("—".to_string(), |(_, n)| compact(*n));
-            let (status, healthy) = match (&s.state, &s.last_error) {
-                (DriveState::Failed { reason }, _) => (format!("失败：{reason}"), false),
-                (DriveState::Ready, Some(e)) => (format!("已就绪，{e}"), false),
-                (DriveState::Ready, None) => ("已就绪".to_string(), true),
-                (DriveState::Building { .. }, _) => ("建立索引中".to_string(), true),
-                (DriveState::Loading, _) => ("读取缓存中".to_string(), true),
-            };
+            let (status, status_color) = drive_status(s);
             DriveRow {
                 letter: s.letter,
                 title: format!("{}:", s.letter),
                 file_system: "NTFS".to_string(),
                 files,
                 status,
-                healthy,
+                status_color,
+                in_catalog: Some(true),
                 indexable: true,
                 checked: selection.checked(s.letter),
             }
@@ -510,7 +546,7 @@ fn on_volumes_ready(volumes: Vec<VolumeInfo>) {
         std::mem::take(&mut u.save_after_scan)
     });
     if save {
-        set_foot_hint(None);
+        set_foot_hint(None, false);
         apply_and_close();
         return;
     }
@@ -544,7 +580,7 @@ unsafe fn create() -> windows::core::Result<()> {
         WINDOW_EX_STYLE(0),
         class,
         w!("SaveSearch 设置"),
-        WINDOW_STYLE(CAPTION_DLG | WS_CLIPCHILDREN_RAW),
+        WINDOW_STYLE(CAPTION_DLG | WS_CLIPCHILDREN_RAW) | WS_THICKFRAME,
         0,
         0,
         WINDOW_W,
@@ -573,8 +609,8 @@ unsafe fn create() -> windows::core::Result<()> {
             bottom: GetSystemMetrics(SM_CYSCREEN),
         }
     };
-    let ww = sc(WINDOW_W);
-    let wh = sc(WINDOW_H).min(wr.bottom - wr.top - sc(40));
+    let ww = sc(WINDOW_W).min((wr.right - wr.left - sc(16)).max(1));
+    let wh = sc(WINDOW_H).min((wr.bottom - wr.top - sc(24)).max(1));
     let _ = MoveWindow(
         hwnd,
         wr.left + (wr.right - wr.left - ww) / 2,
@@ -599,7 +635,8 @@ unsafe fn create() -> windows::core::Result<()> {
         None,
     )?;
 
-    let s = ss_config::load_settings();
+    let mut s = ss_config::load_settings();
+    s.autostart = crate::autostart::displayed();
     let fonts = make_fonts(dpi);
     let make_edit = |value: &str, style: u32| -> HWND {
         let v = crate::wide(value);
@@ -633,7 +670,7 @@ unsafe fn create() -> windows::core::Result<()> {
     } else {
         Tab::Drives
     };
-    let drive_selection = DriveSelection { initial: s.indexed_drives, ..Default::default() };
+    let drive_selection = DriveSelection { initial: s.indexed_drives.clone(), ..Default::default() };
     let initial_drives = quick_drive_rows(&drive_selection);
 
     SETTINGS_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -644,6 +681,8 @@ unsafe fn create() -> windows::core::Result<()> {
             content,
             edits,
             tab: initial_tab,
+            initial: s.clone(),
+            keyboard_focus: None,
             drives: initial_drives,
             volumes_loading: true,
             drive_selection,
@@ -652,7 +691,7 @@ unsafe fn create() -> windows::core::Result<()> {
             presets: s.preset_folders,
             favorites: ss_config::favorites(),
             hide_system: s.hide_system,
-            autostart: crate::autostart::displayed(),
+            autostart: s.autostart,
             autostart_edited: false,
             popup: s.popup_enabled,
             show_favorites: s.popup_show_favorites,
@@ -663,7 +702,8 @@ unsafe fn create() -> windows::core::Result<()> {
             hotkey_hint,
             limit_hint: None,
             recent_hint: None,
-            foot_hint: ss_config::load_settings().autostart_error,
+            foot_hint: s.autostart_error,
+            foot_error: true,
             fonts,
             dpi,
             scroll: 0,
@@ -679,6 +719,7 @@ unsafe fn create() -> windows::core::Result<()> {
     theme::apply_window(hwnd);
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(Some(hwnd));
     // 后台异步枚举完整卷列表，绝不阻塞 UI 线程
     start_volume_scan(hwnd);
     Ok(())
@@ -692,13 +733,15 @@ unsafe fn layout_content() {
     };
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    let top_h = TOP_H * dpi / 96;
+    let wide = rc.right >= WIDE_MIN * dpi / 96;
+    let nav_w = if wide { NAV_W * dpi / 96 } else { 0 };
+    let top_h = if wide { 0 } else { TOP_H * dpi / 96 };
     let foot_h = FOOT_H * dpi / 96;
     let _ = MoveWindow(
         content,
-        0,
+        nav_w,
         top_h,
-        rc.right,
+        rc.right - nav_w,
         (rc.bottom - top_h - foot_h).max(40),
         true,
     );
@@ -748,18 +791,10 @@ impl Walk<'_> {
         }
     }
 
-    unsafe fn card_box(&self, y: i32, h: i32) {
-        if let Some(hdc) = self.hdc {
-            let w = self.logical_width() - SIDE * 2 - 8;
-            let r = self.rect(SIDE, y, w, h);
-            paint::round_rect(hdc, r, self.sc(CARD_R), self.t.bg, Some(self.t.border), self.t.shell_bg);
-        }
-    }
-
     unsafe fn divider(&self, y: i32) {
         if let Some(hdc) = self.hdc {
             let w = self.logical_width() - SIDE * 2 - 8;
-            let r = self.rect(SIDE + 14, y, w - 28, 1);
+            let r = self.rect(SIDE, y, w, 1);
             paint::fill_rect(
                 hdc,
                 RECT {
@@ -776,9 +811,9 @@ impl Walk<'_> {
         self.text(
             title,
             self.rect(SIDE + 2, y, w, 20),
-            self.t.path_fg,
-            self.u.fonts.small,
-            DT_LEFT,
+            self.t.fg,
+            self.u.fonts.heading,
+            DT_LEFT | DT_END_ELLIPSIS,
         );
     }
 
@@ -868,6 +903,7 @@ impl Walk<'_> {
         hint: Option<&str>,
     ) -> i32 {
         let card_w = self.logical_width() - SIDE * 2 - 8;
+        let input_w = input_w.min((card_w * 2 / 5).max(58));
         let ix = SIDE + card_w - 14 - input_w;
         let r = self.rect(ix, y + 10, input_w, INPUT_H);
         if let Some(hdc) = self.hdc {
@@ -886,6 +922,7 @@ impl Walk<'_> {
             right: r.right - self.sc(8),
             bottom: top + inner_h,
         });
+        self.hits.push((r, Hit::Edit(edit_idx)));
         let text_w = ix - (SIDE + 14) - 12;
         self.text(
             label,
@@ -951,13 +988,12 @@ impl Walk<'_> {
     unsafe fn run_drives(&mut self) -> i32 {
         let card_w = self.logical_width() - SIDE * 2 - 8;
         let mut y = 14;
-        self.section_title("NTFS 固定磁盘与实时状态", y);
+        self.section_title("本机磁盘", y);
         y += 24;
 
-        let row_h = 52;
-        let count = self.u.drives.len().max(1) as i32;
-        let card_h = count * row_h + if self.u.volumes_loading { 26 } else { 0 };
-        self.card_box(y, card_h);
+        let stacked = card_w < 370;
+        let row_h = if stacked { 76 } else { 52 };
+        self.divider(y);
 
         let mut cy = y;
         if self.u.drives.is_empty() {
@@ -978,50 +1014,30 @@ impl Walk<'_> {
                 if i > 0 {
                     self.divider(cy);
                 }
-                // 左侧健康状态小圆点
+                // 盘符标识、卷名与文件数在左；当前状态和选择开关在右。
                 if let Some(hdc) = self.hdc {
-                    let dot_r = self.sc(4) as f32;
-                    let cx = self.sc(SIDE + 20) as f32;
-                    let dot_y = (self.sc(cy + 18) - self.u.scroll) as f32;
-                    paint::circle(
-                        hdc,
-                        cx,
-                        dot_y,
-                        dot_r,
-                        if d.healthy { self.t.ok } else { self.t.err },
-                        None,
-                    );
+                    let badge = self.rect(SIDE + 3, cy + 14, 26, 23);
+                    paint::round_rect(hdc, badge, self.sc(2), self.t.sel_bg, Some(self.t.border), self.t.bg);
+                    self.text(&d.letter.to_string(), badge, self.t.accent, self.u.fonts.mono, DT_CENTER);
                 }
                 // 右侧 Toggle 开关（勾选是否参与索引）
                 let toggle_w = 38;
-                let tx = SIDE + card_w - 14 - toggle_w;
+                let tx = SIDE + card_w - 4 - toggle_w;
                 let tr = self.rect(tx, cy + 16, toggle_w, 20);
                 if let Some(hdc) = self.hdc {
                     paint::toggle_switch(
                         hdc,
                         tr,
                         d.checked,
-                        self.u.hover == Some(Hit::Drive(i)),
+                        self.u.hover == Some(Hit::Drive(d.letter)),
                         d.indexable,
                     );
                 }
                 if d.indexable {
-                    self.hits.push((tr, Hit::Drive(i)));
+                    self.hits.push((self.rect(SIDE, cy, card_w, row_h), Hit::Drive(d.letter)));
                 }
-                // 文件数靠右显示在 Toggle 左侧
-                let count_w = 72;
-                let count_x = tx - 10 - count_w;
-                self.text(
-                    &d.files,
-                    self.rect(count_x, cy + 8, count_w, 20),
-                    self.t.fg,
-                    self.u.fonts.mono,
-                    DT_RIGHT,
-                );
-                // 文件系统胶囊紧跟盘名
-                let name_x = SIDE + 30;
-                let fs_w = 48;
-                let name_w = (count_x - name_x - fs_w - 14).max(80);
+                let name_x = SIDE + 37;
+                let name_w = if stacked { tx - name_x - 6 } else { (tx - name_x - 12) * 5 / 11 };
                 self.text(
                     &d.title,
                     self.rect(name_x, cy + 8, name_w, 20),
@@ -1029,20 +1045,42 @@ impl Walk<'_> {
                     self.u.fonts.semi,
                     DT_LEFT | DT_END_ELLIPSIS,
                 );
-                let fs_rc = self.rect(count_x - fs_w - 6, cy + 9, fs_w, 18);
-                if let Some(hdc) = self.hdc {
-                    paint::round_rect(hdc, fs_rc, self.sc(4), self.t.alt_bg, None, self.t.bg);
-                }
-                self.text(&d.file_system, fs_rc, self.t.path_fg, self.u.fonts.mono, DT_CENTER);
-
-                // 第二行：完整清晰的状态/错误说明
+                let volume_info = if d.files == "—" { d.file_system.clone() }
+                    else { format!("{} · {} 个文件", d.file_system, d.files) };
                 self.text(
-                    &d.status,
-                    self.rect(name_x, cy + 28, tx - name_x - 10, 18),
-                    if d.healthy { self.t.ok } else { self.t.err },
+                    &volume_info,
+                    self.rect(name_x, cy + 27, name_w, 18),
+                    self.t.path_fg,
                     self.u.fonts.small,
                     DT_LEFT | DT_END_ELLIPSIS,
                 );
+                let modified = self.u.drive_selection.edits.contains_key(&d.letter);
+                let pending = d.indexable && d.in_catalog.is_some_and(|indexed| indexed != d.checked);
+                let next = if modified || pending {
+                    match (d.checked, modified, pending) {
+                        (true, true, true) => "待保存 · 下次启动加入",
+                        (false, true, true) => "待保存 · 下次启动移出",
+                        (true, false, true) => "下次启动加入",
+                        (false, false, true) => "下次启动移出",
+                        _ => "待保存",
+                    }
+                } else { "" };
+                if stacked {
+                    let flags = DT_LEFT | DT_END_ELLIPSIS;
+                    let status_y = if next.is_empty() { cy + 46 } else { cy + 41 };
+                    self.text(&d.status, self.rect(name_x, status_y, card_w - 40, 17),
+                        d.status_color.value(self.t), self.u.fonts.small, flags);
+                    self.text(next, self.rect(name_x, cy + 58, card_w - 40, 16),
+                        self.t.accent, self.u.fonts.small, flags);
+                } else {
+                    let state_x = name_x + name_w + 5;
+                    let state_width = tx - state_x - 7;
+                    let state_y = if next.is_empty() { cy + 14 } else { cy + 4 };
+                    self.text(&d.status, self.rect(state_x, state_y, state_width, 23),
+                        d.status_color.value(self.t), self.u.fonts.small, DT_RIGHT | DT_END_ELLIPSIS);
+                    self.text(next, self.rect(state_x, cy + 26, state_width, 19),
+                        self.t.accent, self.u.fonts.small, DT_RIGHT | DT_END_ELLIPSIS);
+                }
                 cy += row_h;
             }
             if self.u.volumes_loading {
@@ -1061,7 +1099,7 @@ impl Walk<'_> {
 
         self.section_title("索引维护", y);
         y += 24;
-        self.card_box(y, 58);
+        self.divider(y);
         self.text(
             &self.u.stats,
             self.rect(SIDE + 14, y + 10, card_w - 120, 20),
@@ -1070,7 +1108,7 @@ impl Walk<'_> {
             DT_LEFT | DT_END_ELLIPSIS,
         );
         self.text(
-            "修改勾选的索引磁盘后，下次重启生效；重建索引期间可正常搜索。",
+            "重建期间仍可搜索现有索引。",
             self.rect(SIDE + 14, y + 31, card_w - 120, 18),
             self.t.path_fg,
             self.u.fonts.small,
@@ -1086,13 +1124,7 @@ impl Walk<'_> {
         self.section_title("常规与快捷键", y);
         y += 24;
 
-        let card1_h = 50
-            + if self.u.hotkey_hint.is_some() { 20 } else { 0 }
-            + 50
-            + if self.u.limit_hint.is_some() { 20 } else { 0 }
-            + 52
-            + 52;
-        self.card_box(y, card1_h);
+        self.divider(y);
         let mut cy = y;
         cy = self.input_row(
             "全局呼出热键",
@@ -1169,7 +1201,7 @@ impl Walk<'_> {
             items.len() as i32 * ROW_H
         };
         let card_h = 12 + list_h + 36;
-        self.card_box(y, card_h);
+        self.divider(y);
         let mut cy = y + 10;
         if items.is_empty() {
             self.text(
@@ -1202,13 +1234,7 @@ impl Walk<'_> {
         self.section_title("保存 / 打开对话框快选浮窗", y);
         y += 24;
 
-        let card1_h = 52
-            + 44 * 3
-            + 50
-            + if self.u.recent_hint.is_some() { 20 } else { 0 }
-            + 52
-            + 68;
-        self.card_box(y, card1_h);
+        self.divider(y);
         let mut cy = y;
         cy = self.toggle_row(
             "启用快选浮窗",
@@ -1256,87 +1282,47 @@ impl Walk<'_> {
         );
         self.divider(cy);
         cy = self.toggle_row(
-            "按来源显示极浅微底色",
-            "关闭后统一为纯白卡片，仍保留右上角来源胶囊",
+            "按来源显示底色",
+            "分别设置已打开、收藏和最近位置的颜色",
             cy,
             self.u.popup_colors.enabled,
             self.u.popup,
             Hit::Flag(Flag::PopupColors),
         );
 
-        // 三块可点击自定义色卡（兼实时预览）+ 恢复默认
+        // 色样和名称分别绘制，深色自定义底色不会影响名称的对比度。
         let colors_on = self.u.popup && self.u.popup_colors.enabled;
+        let narrow = card_w < 425;
+        let gap = 6;
+        let inner_w = card_w - 28;
         let reset_w = 78;
-        let gap = 8;
-        let sw_total = card_w - 28 - reset_w - gap;
-        let sw_w = (sw_total - gap * 2) / 3;
+        let colors_w = if narrow { inner_w } else { inner_w - reset_w - gap };
+        let sw_w = (colors_w - gap * 2) / 3;
         let specs = [
-            (
-                "已打开",
-                self.u.popup_colors.open,
-                self.t.pill_open_bg,
-                self.t.pill_open_fg,
-                PopupColor::Open,
-            ),
-            (
-                "收藏",
-                self.u.popup_colors.favorite,
-                self.t.pill_fav_bg,
-                self.t.pill_fav_fg,
-                PopupColor::Favorite,
-            ),
-            (
-                "最近打开",
-                self.u.popup_colors.recent,
-                self.t.pill_recent_bg,
-                self.t.pill_recent_fg,
-                PopupColor::Recent,
-            ),
+            ("已打开", self.u.popup_colors.open, PopupColor::Open),
+            ("收藏", self.u.popup_colors.favorite, PopupColor::Favorite),
+            ("最近", self.u.popup_colors.recent, PopupColor::Recent),
         ];
-        for (i, (label, bg_col, pill_bg, pill_fg, which)) in specs.into_iter().enumerate() {
+        for (i, (label, color, which)) in specs.into_iter().enumerate() {
             let sx = SIDE + 14 + i as i32 * (sw_w + gap);
-            let sr = self.rect(sx, cy + 8, sw_w, 46);
+            let sr = self.rect(sx, cy + 8, sw_w, 30);
             let hit = Hit::Color(which);
             if let Some(hdc) = self.hdc {
-                let fill = if colors_on { bg_col } else { self.t.alt_bg };
-                let edge = if colors_on && self.u.hover == Some(hit) {
-                    self.t.accent
-                } else {
-                    self.t.border
-                };
-                paint::round_rect(hdc, sr, self.sc(8), fill, Some(edge), self.t.bg);
-                let pill = self.rect(sx + 8, cy + 14, 52, 16);
-                paint::round_rect(
-                    hdc,
-                    pill,
-                    self.sc(8),
-                    if colors_on { pill_bg } else { self.t.border },
-                    None,
-                    fill,
-                );
-                self.text(
-                    label,
-                    pill,
-                    if colors_on { pill_fg } else { self.t.path_fg },
-                    self.u.fonts.small,
-                    DT_CENTER,
-                );
-                self.text(
-                    "点击选色",
-                    self.rect(sx + 8, cy + 33, sw_w - 16, 16),
-                    self.t.path_fg,
-                    self.u.fonts.small,
-                    DT_LEFT,
-                );
+                let hover = colors_on && self.u.hover == Some(hit);
+                let surface = if hover { self.t.hover_bg } else { self.t.bg };
+                paint::round_rect(hdc, sr, self.sc(3), surface, Some(self.t.border), self.t.bg);
+                paint::round_rect(hdc, self.rect(sx + 5, cy + 16, 13, 13), self.sc(2),
+                    if colors_on { color } else { self.t.alt_bg }, Some(self.t.border_strong), surface);
+                self.text(label, self.rect(sx + 22, cy + 8, sw_w - 24, 30),
+                    if colors_on { self.t.fg } else { self.t.path_fg }, self.u.fonts.small, DT_LEFT | DT_END_ELLIPSIS);
             }
-            if colors_on {
-                self.hits.push((sr, hit));
-            }
+            if colors_on { self.hits.push((sr, hit)); }
         }
         if self.u.popup {
-            self.button("恢复默认", SIDE + card_w - 14 - reset_w, cy + 17, Hit::ResetColors);
+            self.button("恢复默认", if narrow { SIDE + 14 } else { SIDE + card_w - 14 - reset_w },
+                cy + if narrow { 43 } else { 9 }, Hit::ResetColors);
         }
-        y = cy + 68 + 16;
+        y = cy + if narrow { 86 } else { 58 };
 
         // 收藏夹管理卡片
         self.section_title("收藏夹管理（排序与删除立即生效）", y);
@@ -1347,7 +1333,7 @@ impl Walk<'_> {
         } else {
             16 + favs.len() as i32 * ROW_H
         };
-        self.card_box(y, fav_h);
+        self.divider(y);
         if favs.is_empty() {
             self.text(
                 "还没有收藏。在快选浮窗里右键任意文件夹即可添加到收藏。",
@@ -1455,6 +1441,7 @@ fn invalidate_content() {
     if let Some(content) = SUI.with(|c| c.borrow().as_ref().map(|u| u.content)) {
         let _ = unsafe { InvalidateRect(Some(content), None, false) };
     }
+    invalidate_frame();
 }
 
 fn invalidate_frame() {
@@ -1497,7 +1484,7 @@ unsafe fn paint_content(hwnd: HWND) {
     let _ = GetClientRect(hwnd, &mut rc);
     let t = theme::current();
     paint::buffered(hdc, rc, |mem, lrc| unsafe {
-        paint::fill_rect(mem, lrc, t.shell_bg);
+        paint::fill_rect(mem, lrc, t.bg);
         SUI.with(|c| {
             let b = c.borrow();
             let Some(u) = b.as_ref() else {
@@ -1512,6 +1499,9 @@ unsafe fn paint_content(hwnd: HWND) {
                 edit_rects: [None, None, None],
             };
             walk.run();
+            if let Some((r, _)) = walk.hits.iter().find(|(_, hit)| Some(*hit) == u.keyboard_focus) {
+                focus_frame(mem, *r, t.accent);
+            }
             let sc = |v: i32| v * u.dpi / 96;
             if let Some((top, h)) = scroll_thumb(u.total_h, lrc.bottom, u.scroll as f32, sc(28)) {
                 let w = sc(5);
@@ -1529,7 +1519,14 @@ unsafe fn paint_content(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-/// 绘制顶部居中分段 Tab 栏 + 底部保存/取消动作栏。
+unsafe fn focus_frame(hdc: HDC, r: RECT, color: u32) {
+    for line in [
+        RECT { bottom: r.top + 1, ..r }, RECT { top: r.bottom - 1, ..r },
+        RECT { right: r.left + 1, ..r }, RECT { left: r.right - 1, ..r },
+    ] { paint::fill_rect(hdc, line, color); }
+}
+
+/// 宽窗显示左侧目录，窄窗将三个入口移到顶栏。
 unsafe fn paint_chrome(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -1539,90 +1536,47 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let state = SUI.with(|c| {
         c.borrow()
             .as_ref()
-            .map(|u| (u.dpi, u.fonts, u.tab, u.foot_hint.clone(), u.hover))
+            .map(|u| (u.dpi, u.fonts, u.tab, u.foot_hint.clone(), u.foot_error,
+                u.hover, u.keyboard_focus, u.modified()))
     });
-    if let Some((dpi, fonts, active_tab, hint, hover)) = state {
+    if let Some((dpi, fonts, active_tab, hint, error, hover, focus, modified)) = state {
         let sc = |v: i32| v * dpi / 96;
         let top_h = sc(TOP_H);
         let foot_h = sc(FOOT_H);
         let mut hits: Vec<(RECT, Hit)> = Vec::new();
 
-        // 1. 顶部导航栏
-        let top_area = RECT {
-            left: 0,
-            top: 0,
-            right: rc.right,
-            bottom: top_h,
+        let wide = rc.right >= sc(WIDE_MIN);
+        let nav_area = if wide {
+            RECT { left: 0, top: 0, right: sc(NAV_W), bottom: rc.bottom - foot_h }
+        } else {
+            RECT { left: 0, top: 0, right: rc.right, bottom: top_h }
         };
-        paint::buffered(hdc, top_area, |mem, lrc| unsafe {
-            paint::fill_rect(mem, lrc, t.bg);
-            paint::fill_rect(
-                mem,
-                RECT {
-                    left: 0,
-                    top: lrc.bottom - 1,
-                    right: lrc.right,
-                    bottom: lrc.bottom,
-                },
-                t.border,
-            );
-            let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-            let mut title_rc = RECT {
-                left: sc(SIDE),
-                top: 0,
-                right: sc(180),
-                bottom: lrc.bottom,
-            };
-            text(mem, "偏好设置", &mut title_rc, t.fg, fonts.heading, flags | DT_LEFT);
-
-            // 右侧/居中圆角分段 Tab 轨道
-            let seg_pad = sc(3);
-            let tab_h = sc(28);
-            let tab_widths: Vec<i32> = TABS
-                .iter()
-                .map(|(_, label)| measure_in(mem, fonts.semi, label) + sc(26))
-                .collect();
-            let track_w = tab_widths.iter().sum::<i32>() + seg_pad * 2 + sc(2) * (TABS.len() as i32 - 1);
-            let track_h = tab_h + seg_pad * 2;
-            let track_x = lrc.right - sc(SIDE) - track_w;
-            let track_y = (lrc.bottom - track_h) / 2;
-            let track = RECT {
-                left: track_x,
-                top: track_y,
-                right: track_x + track_w,
-                bottom: track_y + track_h,
-            };
-            paint::round_rect(mem, track, sc(8), t.alt_bg, Some(t.border), t.bg);
-
-            let mut tx = track.left + seg_pad;
-            for ((tab, label), &tw) in TABS.iter().zip(&tab_widths) {
-                let item = RECT {
-                    left: tx,
-                    top: track.top + seg_pad,
-                    right: tx + tw,
-                    bottom: track.top + seg_pad + tab_h,
+        paint::buffered(hdc, nav_area, |mem, lrc| unsafe {
+            paint::fill_rect(mem, lrc, t.shell_bg);
+            let border = if wide { RECT { left: lrc.right - 1, ..lrc } }
+                else { RECT { top: lrc.bottom - 1, ..lrc } };
+            paint::fill_rect(mem, border, t.border);
+            for (i, (tab, label)) in TABS.iter().enumerate() {
+                let item = if wide {
+                    let y = sc(16 + 40 * i as i32);
+                    RECT { left: sc(9), top: y, right: lrc.right - sc(9), bottom: y + sc(34) }
+                } else {
+                    let w = (lrc.right - sc(16)) / TABS.len() as i32;
+                    let x = sc(8) + i as i32 * w;
+                    RECT { left: x, top: sc(8), right: x + w - sc(3), bottom: lrc.bottom - sc(8) }
                 };
-                let is_active = *tab == active_tab;
-                let is_hover = hover == Some(Hit::Tab(*tab));
-                if is_active {
-                    paint::round_rect(mem, item, sc(6), t.accent, None, t.alt_bg);
-                } else if is_hover {
-                    paint::round_rect(mem, item, sc(6), t.bg, None, t.alt_bg);
+                let hit = Hit::Tab(*tab);
+                let active = *tab == active_tab;
+                if active || hover == Some(hit) {
+                    paint::round_rect(mem, item, sc(3), if active { t.sel_bg } else { t.hover_bg }, None, t.shell_bg);
                 }
-                let mut tr = item;
-                text(
-                    mem,
-                    label,
-                    &mut tr,
-                    if is_active { t.accent_fg } else { t.path_fg },
-                    fonts.semi,
-                    flags | DT_CENTER,
-                );
-                hits.push((item, Hit::Tab(*tab)));
-                tx += tw + sc(2);
+                let mut tr = if wide { RECT { left: item.left + sc(10), ..item } } else { item };
+                text(mem, label, &mut tr, if active { t.accent } else { t.path_fg }, fonts.semi,
+                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | if wide { DT_LEFT } else { DT_CENTER });
+                if focus == Some(hit) { focus_frame(mem, item, t.accent); }
+                hits.push((item, hit));
             }
         });
-
         // 2. 底部保存/取消动作栏
         let foot_area = RECT {
             left: 0,
@@ -1631,7 +1585,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
             bottom: rc.bottom,
         };
         paint::buffered(hdc, foot_area, |mem, lrc| unsafe {
-            paint::fill_rect(mem, lrc, t.bg);
+            paint::fill_rect(mem, lrc, t.shell_bg);
             paint::fill_rect(
                 mem,
                 RECT {
@@ -1643,25 +1597,25 @@ unsafe fn paint_chrome(hwnd: HWND) {
                 t.border,
             );
             let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-            let (bw, bh) = (sc(84), sc(32));
+            let (bw, bh) = (sc(64), sc(30));
             let by = (foot_h - bh) / 2;
-            let cancel = RECT {
+            let save = RECT {
                 left: lrc.right - sc(SIDE) - bw,
                 top: by,
                 right: lrc.right - sc(SIDE),
                 bottom: by + bh,
             };
-            let save = RECT {
-                left: cancel.left - sc(8) - bw,
-                right: cancel.left - sc(8),
-                ..cancel
+            let cancel = RECT {
+                left: save.left - sc(8) - bw,
+                right: save.left - sc(8),
+                ..save
             };
             let cancel_fill = if hover == Some(Hit::Cancel) {
                 t.alt_bg
             } else {
                 t.bg
             };
-            paint::round_rect(mem, cancel, sc(7), cancel_fill, Some(t.border_strong), t.bg);
+            paint::round_rect(mem, cancel, sc(4), cancel_fill, Some(t.border_strong), t.shell_bg);
             let mut r = cancel;
             text(mem, "取消", &mut r, t.fg, fonts.semi, flags | DT_CENTER);
 
@@ -1670,18 +1624,19 @@ unsafe fn paint_chrome(hwnd: HWND) {
             } else {
                 t.accent
             };
-            paint::round_rect(mem, save, sc(7), save_fill, None, t.bg);
+            paint::round_rect(mem, save, sc(4), save_fill, None, t.shell_bg);
             let mut r = save;
             text(mem, "保存", &mut r, t.accent_fg, fonts.semi, flags | DT_CENTER);
 
             let mut r = RECT {
                 left: sc(SIDE),
                 top: 0,
-                right: save.left - sc(12),
+                right: cancel.left - sc(12),
                 bottom: foot_h,
             };
             match &hint {
-                Some(h) => text(mem, h, &mut r, t.err, fonts.small, flags | DT_LEFT | DT_END_ELLIPSIS),
+                Some(h) => text(mem, h, &mut r, if error { t.err } else { t.path_fg }, fonts.small, flags | DT_LEFT | DT_END_ELLIPSIS),
+                None if modified => text(mem, "有更改待保存", &mut r, t.accent, fonts.small, flags | DT_LEFT),
                 None => text(
                     mem,
                     concat!("SaveSearch v", env!("CARGO_PKG_VERSION")),
@@ -1690,6 +1645,11 @@ unsafe fn paint_chrome(hwnd: HWND) {
                     fonts.small,
                     flags | DT_LEFT,
                 ),
+            }
+            for (rect, target) in [(save, Hit::Save), (cancel, Hit::Cancel)] {
+                if focus == Some(target) {
+                    focus_frame(mem, RECT { left: rect.left - 2, right: rect.right + 2, top: rect.top - 2, bottom: rect.bottom + 2 }, t.accent);
+                }
             }
             let to_window = |r: RECT| RECT {
                 top: r.top + foot_area.top,
@@ -1709,10 +1669,11 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-fn set_foot_hint(s: Option<String>) {
+fn set_foot_hint(s: Option<String>, error: bool) {
     SUI.with(|c| {
         if let Some(u) = c.borrow_mut().as_mut() {
             u.foot_hint = s;
+            u.foot_error = error;
         }
     });
     invalidate_frame();
@@ -1731,12 +1692,12 @@ fn apply_and_close() {
     let drives = match drive_result {
         Some(Ok(Some(drives))) => drives,
         Some(Ok(None)) => {
-            set_foot_hint(Some("正在检测磁盘，完成后保存。".into()));
+            set_foot_hint(Some("正在检测磁盘，完成后保存。".into()), false);
             return;
         }
         Some(Err(message)) => {
             switch_tab(Tab::Drives);
-            set_foot_hint(Some(message.into()));
+            set_foot_hint(Some(message.into()), true);
             return;
         }
         None => return,
@@ -1793,6 +1754,10 @@ fn apply_and_close() {
     if search_invalid || popup_invalid {
         invalidate_content();
         invalidate_frame();
+        let target = SUI.with(|c| c.borrow().as_ref().map(|u| {
+            if u.hotkey_hint.is_some() { 0 } else if u.limit_hint.is_some() { 1 } else { 2 }
+        }));
+        if let Some(i) = target { unsafe { focus_item(Hit::Edit(i)); } }
         return;
     }
 
@@ -1822,7 +1787,7 @@ fn apply_and_close() {
         crate::autostart::request(requested);
     }
     if let Err(e) = saved {
-        set_foot_hint(Some(format!("设置已生效，但写入文件失败：{e}")));
+        set_foot_hint(Some(format!("设置已生效，但写入文件失败：{e}")), true);
         return;
     }
     let _ = unsafe { DestroyWindow(hwnd) };
@@ -1830,7 +1795,7 @@ fn apply_and_close() {
 
 fn after_favorite_change(result: std::io::Result<bool>) {
     if let Err(e) = result {
-        set_foot_hint(Some(format!("收藏夹写入文件失败：{e}")));
+        set_foot_hint(Some(format!("收藏夹写入文件失败：{e}")), true);
     }
     let now = ss_config::favorites();
     SUI.with(|c| {
@@ -1848,6 +1813,11 @@ fn favorite_at(i: usize) -> Option<String> {
 unsafe fn run_hit(hit: Hit) {
     match hit {
         Hit::Tab(tab) => switch_tab(tab),
+        Hit::Edit(i) => {
+            if let Some(edit) = SUI.with(|c| c.borrow().as_ref().map(|u| u.edits[i])) {
+                let _ = SetFocus(Some(edit));
+            }
+        }
         Hit::Flag(f) => {
             SUI.with(|c| {
                 if let Some(u) = c.borrow_mut().as_mut() {
@@ -1895,10 +1865,10 @@ unsafe fn run_hit(hit: Hit) {
             });
             invalidate_content();
         }
-        Hit::Drive(i) => {
+        Hit::Drive(letter) => {
             SUI.with(|c| {
                 if let Some(u) = c.borrow_mut().as_mut() {
-                    if let Some(d) = u.drives.get_mut(i) {
+                    if let Some(d) = u.drives.iter_mut().find(|d| d.letter == letter) {
                         u.drive_selection.toggle(d.letter);
                         d.checked = u.drive_selection.checked(d.letter);
                     }
@@ -1918,7 +1888,7 @@ unsafe fn run_hit(hit: Hit) {
             } else {
                 "正在重建索引，请稍候。"
             };
-            set_foot_hint(Some(msg.to_string()));
+            set_foot_hint(Some(msg.to_string()), false);
         }
         Hit::Add(which) => {
             let Some(hwnd) = SUI.with(|c| c.borrow().as_ref().map(|u| u.hwnd)) else {
@@ -2056,6 +2026,10 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             SetBkColor(hdc, COLORREF(t.bg));
             LRESULT(theme::solid_brush(t.bg).0 as isize)
         }
+        WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE => {
+            invalidate_frame();
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
             let dpi = SUI.with(|c| c.borrow().as_ref().map_or(96, |u| u.dpi));
@@ -2093,6 +2067,7 @@ unsafe extern "system" fn content_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 return LRESULT(0);
             }
             let hit = SUI.with(|c| c.borrow().as_ref().and_then(|u| hit_at(&u.hits, x, y)));
+            SUI.with(|c| { if let Some(u) = c.borrow_mut().as_mut() { u.keyboard_focus = None; } });
             if let Some(hit) = hit {
                 run_hit(hit);
             }
@@ -2138,6 +2113,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             paint_chrome(hwnd);
             LRESULT(0)
         }
+        WM_SIZE => {
+            layout_content();
+            invalidate_frame();
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lp.0 as *mut MINMAXINFO);
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            info.ptMinTrackSize.x = 330 * dpi / 96;
+            info.ptMinTrackSize.y = 270 * dpi / 96;
+            LRESULT(0)
+        }
         WM_APP_VOLUMES_READY => {
             let volumes = Box::from_raw(lp.0 as *mut Vec<VolumeInfo>);
             on_volumes_ready(*volumes);
@@ -2158,6 +2145,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(hit) =
                 SUI.with(|c| c.borrow().as_ref().and_then(|u| hit_at(&u.chrome_hits, x, y)))
             {
+                let _ = SetFocus(Some(hwnd));
+                SUI.with(|c| { if let Some(u) = c.borrow_mut().as_mut() { u.keyboard_focus = None; } });
                 run_hit(hit);
             }
             LRESULT(0)
@@ -2191,15 +2180,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// 主消息循环里的键盘与滚轮处理（仅在当前页可见的输入框间 Tab 轮转）。
+/// 将自绘项或原生编辑框带入可视范围，再交给对应 HWND 接收输入。
+unsafe fn focus_item(hit: Hit) {
+    let target = SUI.with(|c| {
+        let mut state = c.borrow_mut();
+        let u = state.as_mut()?;
+        u.keyboard_focus = Some(hit);
+        let target = match hit {
+            Hit::Edit(i) => u.edits[i],
+            Hit::Tab(_) | Hit::Save | Hit::Cancel => u.hwnd,
+            _ => u.content,
+        };
+        if let Some((r, _)) = u.hits.iter().find(|(_, h)| *h == hit) {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(u.content, &mut rc);
+            let pad = 4 * u.dpi / 96;
+            if r.top < pad {
+                u.scroll += r.top - pad;
+            } else if r.bottom > rc.bottom - pad {
+                u.scroll += r.bottom - rc.bottom + pad;
+            }
+        }
+        Some(target)
+    });
+    let Some(target) = target else { return; };
+    invalidate_content();
+    let _ = SetFocus(Some(target));
+    if matches!(hit, Hit::Edit(_)) { send(target, EM_SETSEL, 0, -1); }
+}
+
 pub fn pretranslate(msg: &MSG) -> bool {
-    let Some((hwnd, content, edits, tab)) = SUI.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map(|u| (u.hwnd, u.content, u.edits, u.tab))
-    }) else {
-        return false;
-    };
+    let Some((hwnd, content, edits, tab, current)) = SUI.with(|c| {
+        c.borrow().as_ref().map(|u| (u.hwnd, u.content, u.edits, u.tab, u.keyboard_focus))
+    }) else { return false; };
     unsafe {
         if msg.message == WM_MOUSEWHEEL {
             let under = WindowFromPoint(msg.pt);
@@ -2209,40 +2222,58 @@ pub fn pretranslate(msg: &MSG) -> bool {
             }
             return false;
         }
-        if msg.message != WM_KEYDOWN {
-            return false;
-        }
+        if msg.message != WM_KEYDOWN { return false; }
         let focus = GetFocus();
-        if focus != content && !edits.contains(&focus) && focus != hwnd {
-            return false;
-        }
+        let edit = edits.iter().position(|e| *e == focus);
+        if focus != content && edit.is_none() && focus != hwnd { return false; }
         let vk = msg.wParam.0 as u16;
+        let current = edit.map(Hit::Edit).or(current);
         if vk == VK_ESCAPE.0 {
             let _ = DestroyWindow(hwnd);
             return true;
         }
-        if vk == VK_RETURN.0 {
-            apply_and_close();
+        if vk == VK_TAB.0 {
+            let order = SUI.with(|c| {
+                let state = c.borrow();
+                let u = state.as_ref().unwrap();
+                std::iter::once(Hit::Tab(tab)).chain(u.hits.iter().map(|(_, h)| *h))
+                    .chain([Hit::Cancel, Hit::Save]).collect::<Vec<_>>()
+            });
+            let position = current.and_then(|active| order.iter().position(|h| *h == active));
+            let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let next = match (position, back) {
+                (Some(i), true) => (i + order.len() - 1) % order.len(),
+                (Some(i), false) => (i + 1) % order.len(),
+                (None, true) => order.len() - 1,
+                (None, false) => 0,
+            };
+            focus_item(order[next]);
             return true;
         }
-        if vk == VK_TAB.0 {
-            let visible_edits: Vec<HWND> = match tab {
-                Tab::Drives => Vec::new(),
-                Tab::Search => vec![edits[0], edits[1]],
-                Tab::Popup => vec![edits[2]],
-            };
-            if visible_edits.is_empty() {
+        if matches!(current, Some(Hit::Tab(_))) || (focus == hwnd && current.is_none()) {
+            let offset = if vk == VK_UP.0 || vk == VK_LEFT.0 { -1 }
+                else if vk == VK_DOWN.0 || vk == VK_RIGHT.0 { 1 } else { 0 };
+            if offset != 0 {
+                let i = TABS.iter().position(|(t, _)| *t == tab).unwrap_or(0) as i32;
+                let next = TABS[(i + offset).rem_euclid(TABS.len() as i32) as usize].0;
+                switch_tab(next);
+                focus_item(Hit::Tab(next));
                 return true;
             }
-            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-            let current = visible_edits.iter().position(|e| *e == focus);
-            let next = match (current, shift) {
-                (Some(i), false) => (i + 1) % visible_edits.len(),
-                (Some(i), true) => (i + visible_edits.len() - 1) % visible_edits.len(),
-                (None, _) => 0,
-            };
-            let _ = SetFocus(Some(visible_edits[next]));
-            send(visible_edits[next], EM_SETSEL, 0, -1);
+        }
+        if vk == VK_RETURN.0 || (vk == VK_SPACE.0 && edit.is_none()) {
+            if msg.lParam.0 & (1 << 30) != 0 { return true; }
+            match current {
+                Some(Hit::Edit(_)) | None if vk == VK_RETURN.0 => apply_and_close(),
+                Some(hit) => {
+                    // 刷新、删除或关闭父开关后，旧的自绘项可能已不再可用。
+                    let available = SUI.with(|c| c.borrow().as_ref().is_some_and(|u|
+                        matches!(hit, Hit::Save | Hit::Cancel | Hit::Tab(_)) ||
+                        u.hits.iter().any(|(_, h)| *h == hit)));
+                    if available { run_hit(hit); }
+                }
+                None => return false,
+            }
             return true;
         }
     }

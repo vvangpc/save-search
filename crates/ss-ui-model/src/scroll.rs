@@ -2,7 +2,7 @@
 
 /// 列表的尺寸（像素）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ListGeometry {
+pub struct ListGeometry<const GROUPS: usize = 2> {
     pub count: i32,
     pub item_h: i32,
     pub view_h: i32,
@@ -11,13 +11,13 @@ pub struct ListGeometry {
     /// 分组标题的高度。
     pub header_h: i32,
     /// 标题出现在这些行之前，-1 表示没有。
-    pub heads: [i32; 2],
+    pub heads: [i32; GROUPS],
 }
 
-impl ListGeometry {
+impl<const GROUPS: usize> ListGeometry<GROUPS> {
     /// 没有分组标题和附加内容的列表。
     pub fn plain(count: i32, item_h: i32, view_h: i32) -> Self {
-        ListGeometry { count, item_h, view_h, extra_h: 0, header_h: 0, heads: [-1, -1] }
+        ListGeometry { count, item_h, view_h, extra_h: 0, header_h: 0, heads: [-1; GROUPS] }
     }
 
     /// 第 `idx` 行顶部的位置。`idx == count` 时是最后一行的底部。
@@ -181,6 +181,20 @@ mod tests {
         assert_eq!(H.visible(0.0), Some((0, 1)));
         assert_eq!(H.visible(130.0), Some((2, 3)));
         assert_eq!(H.ensure_visible(3, 0.0), 100.0);
+    }
+
+    #[test]
+    fn three_groups_share_geometry_for_paint_and_hit_testing() {
+        let g = ListGeometry {
+            count: 5, item_h: 42, view_h: 100, extra_h: 0, header_h: 22,
+            heads: [0, 2, 4],
+        };
+        assert_eq!(g.total(), 276);
+        // 滚动后，第二组标题处于视口中部，点击标题不能触发其下的条目。
+        assert_eq!(g.index_at(40, 66.0), None);
+        assert_eq!(g.index_at(62, 66.0), Some(2));
+        assert_eq!(g.index_at(58, g.max_scroll()), Some(4));
+        assert_eq!(g.visible(g.max_scroll()), Some((3, 4)));
     }
 
     #[test]

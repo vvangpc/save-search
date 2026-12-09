@@ -12,7 +12,8 @@ mod text;
 pub use scroll::{ease_toward, scroll_from_thumb, scroll_thumb, ListGeometry};
 pub use selection::{moved, reselect, SelMove};
 pub use popup::{
-    initial_entries, leaf_of, mark_dead, merge_open, without_loading, EntrySource, PopupEntry,
+    initial_entries, leaf_of, mark_dead, merge_open, popup_group_heads, popup_parent_hints,
+    without_loading, EntrySource, PopupEntry,
 };
 pub use scope::{scope_index, scope_key};
 pub use seq::RequestSeq;

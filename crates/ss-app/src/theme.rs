@@ -1,4 +1,4 @@
-//! 界面配色（方案 B：Spotlight / Raycast 极净浅色）+ GDI 画刷缓存 + DWM 窗口圆角外观。
+//! 目录分组界面的暖纸色板、GDI 画刷缓存与 DWM 窗口外观。
 //!
 //! 所有颜色均采用 Windows COLORREF 格式（0x00BBGGRR）。
 
@@ -17,32 +17,32 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-/// 方案 B 极净浅色语义色板。
+/// 搜索、位置快选和设置窗口共用的语义色板。
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
-    /// 主内容卡片 / 输入区纯白底色 (#FFFFFF)
+    /// 主内容与输入区底色。
     pub bg: u32,
-    /// 窗口外壳 / 底栏 / 顶栏极浅冷灰底 (#F8FAFC)
+    /// 窗口外壳、页脚与导航底色。
     pub shell_bg: u32,
-    /// 次级表面 / 胶囊底 / 分段轨道 (#F1F5F9)
+    /// 次级表面与分组标题底色。
     pub alt_bg: u32,
-    /// 主文字深石板色 (#0F172A)
+    /// 主文字。
     pub fg: u32,
-    /// 次级文字 / 路径 / 元数据 (#64748B)
+    /// 路径与元数据文字。
     pub path_fg: u32,
-    /// 品牌主色：现代靛蓝 (#4F46E5)
+    /// 目录标题与主要动作的强调色。
     pub accent: u32,
-    /// 主色悬停态 (#4338CA)
+    /// 主色悬停态。
     pub accent_hover: u32,
     /// 主色上的纯白文字 (#FFFFFF)
     pub accent_fg: u32,
-    /// 选中行柔和靛蓝底 (#EEF2FF)
+    /// 选中行底色。
     pub sel_bg: u32,
-    /// 鼠标悬停行极浅灰蓝底 (#F4F6FB)
+    /// 鼠标悬停行底色。
     pub hover_bg: u32,
-    /// 细分隔线与卡片描边 (#E2E8F0)
+    /// 细分隔线与卡片描边。
     pub border: u32,
-    /// 较强边框（输入框 / 悬浮窗外框 / 按钮边框）(#CBD5E1)
+    /// 输入框、浮窗与按钮边框。
     pub border_strong: u32,
     /// 警告文字与浅底
     pub warn: u32,
@@ -50,51 +50,34 @@ pub struct Theme {
     /// 错误文字与浅底
     pub err: u32,
     pub err_bg: u32,
-    /// 搜索命中高亮底色 (#FEF08A)
+    /// 搜索命中高亮底色。
     pub mark: u32,
-    /// 现代细滚动条滑块 (#CBD5E1)
+    /// 滚动条滑块。
     pub thumb: u32,
-    /// 正常/就绪状态翡翠绿 (#059669)
+    /// 正常或就绪状态。
     pub ok: u32,
-    /// 快选浮窗右上柔和来源胶囊配色
-    pub pill_open_bg: u32,
-    pub pill_open_fg: u32,
-    pub pill_fav_bg: u32,
-    pub pill_fav_fg: u32,
-    pub pill_recent_bg: u32,
-    pub pill_recent_fg: u32,
-    pub pill_dead_bg: u32,
-    pub pill_dead_fg: u32,
 }
 
 const LIGHT: Theme = Theme {
-    bg: rgb(0xFF, 0xFF, 0xFF),
-    shell_bg: rgb(0xF8, 0xFA, 0xFC),
-    alt_bg: rgb(0xF1, 0xF5, 0xF9),
-    fg: rgb(0x0F, 0x17, 0x2A),
-    path_fg: rgb(0x64, 0x74, 0x8B),
-    accent: rgb(0x4F, 0x46, 0xE5),
-    accent_hover: rgb(0x43, 0x38, 0xCA),
+    bg: rgb(0xFF, 0xFD, 0xF7),
+    shell_bg: rgb(0xF7, 0xF1, 0xE6),
+    alt_bg: rgb(0xF1, 0xE8, 0xD9),
+    fg: rgb(0x35, 0x2B, 0x24),
+    path_fg: rgb(0x6B, 0x5A, 0x49),
+    accent: rgb(0x89, 0x59, 0x2C),
+    accent_hover: rgb(0x71, 0x46, 0x24),
     accent_fg: rgb(0xFF, 0xFF, 0xFF),
-    sel_bg: rgb(0xEE, 0xF2, 0xFF),
-    hover_bg: rgb(0xF4, 0xF6, 0xFB),
-    border: rgb(0xE2, 0xE8, 0xF0),
-    border_strong: rgb(0xCB, 0xD5, 0xE1),
+    sel_bg: rgb(0xF3, 0xE6, 0xD0),
+    hover_bg: rgb(0xF8, 0xF2, 0xE8),
+    border: rgb(0xDF, 0xD2, 0xBF),
+    border_strong: rgb(0xC7, 0xB6, 0x9F),
     warn: rgb(0x92, 0x40, 0x0E),
     warn_bg: rgb(0xFE, 0xF3, 0xC7),
     err: rgb(0xDC, 0x26, 0x26),
     err_bg: rgb(0xFE, 0xF2, 0xF2),
-    mark: rgb(0xFE, 0xF0, 0x8A),
-    thumb: rgb(0xCB, 0xD5, 0xE1),
-    ok: rgb(0x05, 0x96, 0x69),
-    pill_open_bg: rgb(0xE0, 0xE7, 0xFF),
-    pill_open_fg: rgb(0x37, 0x30, 0xA3),
-    pill_fav_bg: rgb(0xFE, 0xF3, 0xC7),
-    pill_fav_fg: rgb(0x92, 0x40, 0x0E),
-    pill_recent_bg: rgb(0xDC, 0xFC, 0xE7),
-    pill_recent_fg: rgb(0x16, 0x65, 0x34),
-    pill_dead_bg: rgb(0xE2, 0xE8, 0xF0),
-    pill_dead_fg: rgb(0x64, 0x74, 0x8B),
+    mark: rgb(0xF7, 0xDC, 0x9D),
+    thumb: rgb(0xB1, 0x9F, 0x88),
+    ok: rgb(0x29, 0x68, 0x4D),
 };
 
 const MAX_CACHED_BRUSHES: usize = 64;

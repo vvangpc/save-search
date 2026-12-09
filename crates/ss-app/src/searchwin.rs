@@ -1,4 +1,4 @@
-//! 搜索窗口（方案 B：Spotlight / Raycast 极净浅色悬浮命令面板）。
+//! 搜索窗口：按父目录组织的紧凑结果列表。
 //!
 //! - 无系统标题栏圆角悬浮窗：点击外部失焦自动隐藏（弹出菜单期间保持），顶部空白区可拖动，
 //!   右上角提供设置按钮；Win11 使用系统 DWM 圆角与投影，Win10 自动裁剪圆角与 1px 边框。
@@ -19,7 +19,7 @@ use ss_ui_model::{
     scroll_from_thumb, scroll_thumb, status_line, Banner, Body, BuildProgress, DriveFailure,
     ListGeometry, RequestSeq, ScopeProblem, SelMove, ViewInput,
 };
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW,
@@ -29,7 +29,11 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{
+    InitCommonControlsEx, DRAWITEMSTRUCT, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, ODS_SELECTED,
+    TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_POP, TTM_SETMAXTIPWIDTH,
+    TTTOOLINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, WM_MOUSELEAVE,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -69,6 +73,7 @@ const BAR_H: i32 = 38;
 const FOOT_H: i32 = 34;
 const BANNER_H: i32 = 34;
 const ITEM_H: i32 = 48;
+const GROUP_ROW_H: i32 = 34;
 
 const ANIM_TIMER: usize = 1;
 const TOAST_TIMER: usize = 2;
@@ -139,6 +144,67 @@ struct Summary {
     total_hits: usize,
     elapsed_ms: u32,
     scope_problem: Option<ScopeProblem>,
+}
+
+/// 可见行包含目录标题，选中项始终使用文件索引。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchLine {
+    Directory(usize),
+    File(usize),
+}
+
+#[derive(Default)]
+struct DirectoryRows {
+    lines: Vec<SearchLine>,
+    file_lines: Vec<i32>,
+}
+
+impl DirectoryRows {
+    fn group(items: Vec<SearchResult>) -> (Vec<SearchResult>, Self) {
+        let count = items.len();
+        let mut by_path = HashMap::new();
+        let mut groups: Vec<Vec<SearchResult>> = Vec::new();
+        for file in items {
+            let path = parent_of(&file.path);
+            let index = if let Some(&index) = by_path.get(path) {
+                index
+            } else {
+                let index = groups.len();
+                by_path.insert(path.to_owned(), index);
+                groups.push(Vec::new());
+                index
+            };
+            groups[index].push(file);
+        }
+        let mut files = Vec::with_capacity(count);
+        let mut rows = Self {
+            lines: Vec::with_capacity(count + groups.len()),
+            file_lines: Vec::with_capacity(count),
+        };
+        for group in groups {
+            rows.lines.push(SearchLine::Directory(files.len()));
+            for file in group {
+                rows.file_lines.push(rows.lines.len() as i32);
+                rows.lines.push(SearchLine::File(files.len()));
+                files.push(file);
+            }
+        }
+        (files, rows)
+    }
+
+    fn line(&self, index: i32) -> Option<SearchLine> {
+        let i = usize::try_from(index).ok()?;
+        if self.lines.is_empty() {
+            // 首页仍由 ListGeometry 处理最近和收藏的标题，返回的是文件索引。
+            Some(SearchLine::File(i))
+        } else {
+            self.lines.get(i).copied()
+        }
+    }
+
+    fn file_line(&self, file: i32) -> i32 {
+        self.file_lines.get(file as usize).copied().unwrap_or(file)
+    }
 }
 
 /// 正在建立索引的盘。索引线程写入，界面线程读取。
@@ -217,6 +283,10 @@ struct Ui {
     list_hits: Vec<(RECT, Act)>,
     banner_hits: Vec<(RECT, Act)>,
     results: Rc<Vec<SearchResult>>,
+    directory_rows: Rc<DirectoryRows>,
+    path_tip: HWND,
+    tip_frame: Option<(i32, i32, i32, bool)>,
+    tip_texts: Vec<Vec<u16>>,
     drives: Vec<char>,
     presets: Vec<String>,
     category: Category,
@@ -444,6 +514,15 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
             Some(hinstance),
             None,
         )?;
+        let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_WIN95_CLASSES,
+        });
+        let path_tip = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, PCWSTR::null(),
+            WINDOW_STYLE(st::WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX),
+            0, 0, 0, 0, Some(list), None, Some(hinstance), None,
+        )?;
         let banner_wnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             strip_class,
@@ -546,6 +625,10 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
                 list_hits: Vec::new(),
                 banner_hits: Vec::new(),
                 results: Rc::new(Vec::new()),
+                directory_rows: Rc::new(DirectoryRows::default()),
+                path_tip,
+                tip_texts: Vec::new(),
+                tip_frame: None,
                 drives: Vec::new(),
                 presets: Vec::new(),
                 category: {
@@ -717,7 +800,7 @@ unsafe fn on_dpi_changed(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             u.font_title = fonts.title;
             u.font_icon = fonts.icon;
             u.font_chevron = fonts.chevron;
-            u.item_h = ITEM_H * dpi / 96;
+            u.item_h = if u.query_text.is_empty() { ITEM_H } else { GROUP_ROW_H } * dpi / 96;
             u.extra_h = u.extra_h * dpi / old_dpi;
             u.combo_w = u.combo_w * dpi / old_dpi;
             u.scroll_y = u.scroll_y * dpi as f32 / old_dpi as f32;
@@ -1052,6 +1135,11 @@ fn show_results(
     } else {
         0
     };
+    let (items, directory_rows) = if query.is_empty() {
+        (items, DirectoryRows::default())
+    } else {
+        DirectoryRows::group(items)
+    };
     UI.with(|c| {
         if let Some(ui) = c.borrow_mut().as_mut() {
             let old_path = usize::try_from(ui.sel)
@@ -1062,6 +1150,10 @@ fn show_results(
             ui.reset_position_pending = false;
             let keep_position = keep_position && ui.query_text == query;
             ui.results = Rc::new(items);
+            ui.directory_rows = Rc::new(directory_rows);
+            ui.tip_frame = None;
+            ui.item_h = if query.is_empty() { ITEM_H } else { GROUP_ROW_H } * ui.dpi / 96;
+            ui.hover = -1;
             ui.heads = heads;
             ui.query_text = query;
             ui.summary = summary;
@@ -1080,7 +1172,6 @@ fn show_results(
                 } else {
                     0
                 };
-                ui.hover = -1;
             }
         }
     });
@@ -1258,6 +1349,10 @@ fn selected_item() -> Option<(String, String)> {
     UI.with(|c| {
         let b = c.borrow();
         let ui = b.as_ref()?;
+        // 输入或范围已换，尚未返回的这轮查询不能激活上一轮留下的文件。
+        if ui.reset_position_pending {
+            return None;
+        }
         let r = ui.results.get(usize::try_from(ui.sel).ok()?)?;
         Some((r.path.clone(), r.name.clone()))
     })
@@ -1375,6 +1470,7 @@ fn absorb_meta() {
             for (path, m) in results {
                 u.metas.insert(path, Rc::new(m));
             }
+            u.tip_frame = None;
             u.list
         })
     });
@@ -1489,8 +1585,23 @@ pub fn pretranslate(msg: &MSG) -> bool {
         return false;
     };
     let g = geometry(list);
-    let cur = UI.with(|c| c.borrow().as_ref().map(|u| u.sel).unwrap_or(-1));
-    let Some(new) = moved(cur, how, g.count, g.page()) else {
+    let new = UI.with(|c| {
+        let state = c.borrow();
+        let u = state.as_ref()?;
+        let rows = &u.directory_rows;
+        if u.sel >= 0 && !rows.lines.is_empty() && matches!(how, SelMove::PageDown | SelMove::PageUp) {
+            let from = rows.file_line(u.sel);
+            let dest = moved(from, how, g.count, g.page())?;
+            match rows.line(dest)? {
+                SearchLine::File(i) => Some(i as i32),
+                SearchLine::Directory(i) if how == SelMove::PageUp => Some((i as i32 - 1).max(0)),
+                SearchLine::Directory(i) => Some(i as i32),
+            }
+        } else {
+            moved(u.sel, how, u.results.len() as i32, g.page())
+        }
+    });
+    let Some(new) = new else {
         return false;
     };
     set_sel(list, new);
@@ -1706,7 +1817,7 @@ fn geometry(list: HWND) -> ListGeometry {
         c.borrow()
             .as_ref()
             .map(|u| ListGeometry {
-                count: u.results.len() as i32,
+                count: if u.query_text.is_empty() { u.results.len() } else { u.directory_rows.lines.len() } as i32,
                 item_h: u.item_h,
                 view_h,
                 extra_h: u.extra_h,
@@ -1791,7 +1902,7 @@ fn stop_anim(list: HWND) {
 }
 
 fn set_sel(list: HWND, idx: i32) {
-    let count = geometry(list).count;
+    let count = UI.with(|c| c.borrow().as_ref().map_or(0, |u| u.results.len() as i32));
     if count == 0 {
         return;
     }
@@ -1808,8 +1919,10 @@ fn set_sel(list: HWND, idx: i32) {
 }
 
 fn ensure_visible(list: HWND, idx: i32) {
-    let target = UI.with(|c| c.borrow().as_ref().map(|u| u.target_y).unwrap_or(0.0));
-    let new_t = geometry(list).ensure_visible(idx, target);
+    let (target, line) = UI.with(|c| c.borrow().as_ref().map_or((0.0, idx), |u| {
+        (u.target_y, u.directory_rows.file_line(idx))
+    }));
+    let new_t = geometry(list).ensure_visible(line, target);
     if (new_t - target).abs() > 0.5 {
         set_target(list, new_t);
     }
@@ -1947,7 +2060,7 @@ unsafe fn draw_one(
         right = col - sc_dpi(10);
     }
 
-    // 方案 B 标志性细节：选中行右侧显示克制的 `↵ 定位` 徽章
+    // 在首页选中的位置行右侧显示定位键提示。
     if selected && !gone && right - tx > sc_dpi(220) {
         let badge_txt = "↵ 定位";
         let bw = measure_in(hdc, fmono, badge_txt) + sc_dpi(12);
@@ -2005,6 +2118,129 @@ unsafe fn draw_one(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_file_line(
+    hdc: HDC, rect: RECT, file: &SearchResult, meta: Option<&RowMeta>,
+    selected: bool, hovered: bool, t: &Theme, name_font: HFONT, small_font: HFONT,
+) {
+    let band = RECT {
+        left: rect.left + sc_dpi(12), right: rect.right - sc_dpi(12),
+        top: rect.top + sc_dpi(1), bottom: rect.bottom - sc_dpi(1),
+    };
+    let fill = if selected { t.sel_bg } else if hovered { t.hover_bg } else { t.bg };
+    if selected || hovered {
+        paint::round_rect(hdc, band, sc_dpi(5), fill, None, t.bg);
+    }
+    let icon = sc_dpi(16);
+    let x = band.left + sc_dpi(18);
+    if let Some(hicon) = icons::icon_for(&file.name, file.is_dir) {
+        let _ = DrawIconEx(hdc, x, band.top + (band.bottom - band.top - icon) / 2,
+            hicon, icon, icon, 0, None, DI_NORMAL);
+    }
+    let mut info = RECT { left: band.right - sc_dpi(92), right: band.right - sc_dpi(10), ..band };
+    let (label, name_fg) = match meta {
+        Some(RowMeta::Gone) => ("已不存在", t.path_fg),
+        Some(RowMeta::Info { size, modified }) => (if size.is_empty() { modified.as_str() } else { size.as_str() }, t.fg),
+        None => ("", t.fg),
+    };
+    draw_text(hdc, label, &mut info, t.path_fg, small_font, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    let name = RECT { left: x + icon + sc_dpi(9), right: info.left - sc_dpi(8), ..band };
+    if name.right <= name.left { return; }
+    if measure_in(hdc, name_font, &file.name) <= name.right - name.left {
+        draw_name(hdc, file, "", name, name_fg, name_font, t.mark, fill);
+        return;
+    }
+    // 保留尾部版本号和扩展名。前段仍走命中分段，末段始终落在固定的名称列内。
+    let tail = file.name.char_indices().rev().nth(11).map_or(file.name.as_str(), |(i, _)| &file.name[i..]);
+    let tail_w = measure_in(hdc, name_font, tail);
+    let split = (name.right - tail_w).max(name.left);
+    draw_name(hdc, file, "", RECT { right: split, ..name }, name_fg, name_font, t.mark, fill);
+    let mut end = RECT { left: split, ..name };
+    draw_text(hdc, tail, &mut end, name_fg, name_font, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+unsafe fn draw_directory_line(hdc: HDC, rect: RECT, parent: &str, t: &Theme, label_font: HFONT, path_font: HFONT) {
+    let x = rect.left + sc_dpi(15);
+    let icon = sc_dpi(15);
+    if let Some(hicon) = icons::icon_for("", true) {
+        let _ = DrawIconEx(hdc, x, rect.top + (rect.bottom - rect.top - icon) / 2,
+            hicon, icon, icon, 0, None, DI_NORMAL);
+    }
+    let left = x + icon + sc_dpi(9);
+    let right = rect.right - sc_dpi(19);
+    let leaf = leaf_of(parent);
+    let width = measure_in(hdc, label_font, leaf).min((right - left).max(0) / 2);
+    let mut label = RECT { left, right: left + width, ..rect };
+    let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    draw_text(hdc, leaf, &mut label, t.fg, label_font, flags | DT_END_ELLIPSIS);
+    let ancestor = parent_of(parent);
+    if ancestor != parent {
+        let mut path = RECT { left: left + width + sc_dpi(12), right, ..rect };
+        draw_text(hdc, ancestor, &mut path, t.path_fg, path_font, flags | DT_PATH_ELLIPSIS);
+    }
+}
+
+/// 仅为当前可见行注册完整路径提示，先注销旧区域，再释放对应的 UTF-16 缓冲。
+unsafe fn update_path_tips(list: HWND, g: &ListGeometry, rc: RECT, scroll: i32, body: Body) {
+    let Some((tip, old_texts, tools)) = UI.with(|c| {
+        let mut state = c.borrow_mut();
+        let u = state.as_mut()?;
+        let show = body == Body::Results && !u.animating && u.drag_grab.is_none();
+        let frame = (if show { scroll } else { 0 }, rc.right, rc.bottom, show);
+        if u.tip_frame == Some(frame) { return None; }
+        u.tip_frame = Some(frame);
+        let old = std::mem::take(&mut u.tip_texts);
+        let mut tools = Vec::new();
+        if let Some((first, last)) = g.visible(scroll as f32).filter(|_| show) {
+            for slot in first..=last {
+                let Some(line) = u.directory_rows.line(slot) else { continue; };
+                let text = match line {
+                    SearchLine::Directory(i) => crate::wide(parent_of(&u.results[i].path)),
+                    SearchLine::File(i) => {
+                        let path = &u.results[i].path;
+                        match u.metas.get(path).map(Rc::as_ref) {
+                            Some(RowMeta::Info { size, modified }) => {
+                                let mut text = path.clone();
+                                if !size.is_empty() {
+                                    text.push_str(&format!("\r\n大小 {size}"));
+                                }
+                                if !modified.is_empty() {
+                                    text.push_str(&format!("\r\n修改于 {modified}"));
+                                }
+                                crate::wide(&text)
+                            }
+                            _ => crate::wide(path),
+                        }
+                    }
+                };
+                u.tip_texts.push(text);
+                let top = g.row_top(slot) - scroll;
+                let idx = u.tip_texts.len() - 1;
+                tools.push(TTTOOLINFOW {
+                    cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                    hwnd: list, uId: idx + 1, uFlags: TTF_SUBCLASS,
+                    rect: RECT { top: top.max(0), bottom: (top + g.item_h).min(rc.bottom), ..rc },
+                    lpszText: PWSTR(u.tip_texts[idx].as_mut_ptr()),
+                    ..Default::default()
+                });
+            }
+        }
+        Some((u.path_tip, old, tools))
+    }) else { return; };
+    send(tip, TTM_POP, 0, 0);
+    for i in 0..old_texts.len() {
+        let tool = TTTOOLINFOW {
+            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32, hwnd: list, uId: i+1,
+            ..Default::default()
+        };
+        send(tip, TTM_DELTOOLW, 0, &tool as *const _ as isize);
+    }
+    send(tip, TTM_SETMAXTIPWIDTH, 0, rc.right.max(100) as isize);
+    for tool in tools {
+        send(tip, TTM_ADDTOOLW, 0, &tool as *const _ as isize);
+    }
+}
+
 unsafe fn paint_list(list: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(list, &mut ps);
@@ -2051,7 +2287,9 @@ unsafe fn paint_list(list: HWND) {
             return;
         }
         let mut list_hits: Vec<(RECT, Act)> = Vec::new();
-        let Some(results) = UI.with(|c| c.borrow().as_ref().map(|u| u.results.clone())) else {
+        let Some((results, rows)) = UI.with(|c| {
+            c.borrow().as_ref().map(|u| (u.results.clone(), u.directory_rows.clone()))
+        }) else {
             return;
         };
         let sy = scroll_y as i32;
@@ -2065,27 +2303,30 @@ unsafe fn paint_list(list: HWND) {
                     right: lrc.right,
                     bottom: y + g.item_h,
                 };
-                if let Some(r) = results.get(i as usize) {
-                    let row_meta = UI.with(|c| {
-                        c.borrow()
-                            .as_ref()
-                            .and_then(|u| u.metas.get(&r.path).cloned())
-                    });
-                    if row_meta.is_none() {
-                        missing.push(r.path.clone());
+                let index = match rows.line(i) {
+                    Some(SearchLine::File(index)) => index,
+                    Some(SearchLine::Directory(index)) => {
+                        let path = parent_of(&results[index].path);
+                        draw_directory_line(mem, item_rect, path, &t, fname, fpath);
+                        continue;
                     }
-                    draw_one(
-                        mem,
-                        item_rect,
-                        r,
-                        row_meta.as_deref(),
-                        i == sel,
-                        i == hover,
-                        &t,
-                        fname,
-                        fpath,
-                        fmono,
-                    );
+                    None => continue,
+                };
+                let file = &results[index];
+                let row_meta = UI.with(|c| {
+                    c.borrow().as_ref().and_then(|u| u.metas.get(&file.path).cloned())
+                });
+                if row_meta.is_none() {
+                    missing.push(file.path.clone());
+                }
+                let selected = index as i32 == sel;
+                let hovered = index as i32 == hover;
+                if view_body == Body::Home {
+                    draw_one(mem, item_rect, file, row_meta.as_deref(), selected,
+                        hovered, &t, fname, fpath, fmono);
+                } else {
+                    draw_file_line(mem, item_rect, file, row_meta.as_deref(), selected,
+                        hovered, &t, fname, fpath);
                 }
             }
         }
@@ -2125,6 +2366,7 @@ unsafe fn paint_list(list: HWND) {
         meta::request(missing);
     });
     let _ = EndPaint(list, &ps);
+    update_path_tips(list, &g, rc, scroll_y as i32, view_body);
 }
 
 unsafe fn paint_message(
@@ -2560,9 +2802,30 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     }
 }
 
+fn line_at(list: HWND, y: i32) -> Option<SearchLine> {
+    let g = geometry(list);
+    UI.with(|c| {
+        let state = c.borrow();
+        let u = state.as_ref()?;
+        if u.reset_position_pending || !matches!(u.view_body, Body::Home | Body::Results) {
+            return None;
+        }
+        u.directory_rows.line(g.index_at(y, u.scroll_y)?)
+    })
+}
+
 fn y_to_index(list: HWND, y: i32) -> i32 {
-    let scroll_y = UI.with(|c| c.borrow().as_ref().map(|u| u.scroll_y).unwrap_or(0.0));
-    geometry(list).index_at(y, scroll_y).unwrap_or(-1)
+    match line_at(list, y) {
+        Some(SearchLine::File(i)) => i as i32,
+        _ => -1,
+    }
+}
+
+fn double_click_action(line: Option<SearchLine>, control: bool) -> Option<(i32, Act)> {
+    match line? {
+        SearchLine::Directory(_) => None,
+        SearchLine::File(i) => Some((i as i32, Act::Activate(control))),
+    }
 }
 
 unsafe fn start_thumb_drag(list: HWND, x: i32, y: i32) -> bool {
@@ -2668,19 +2931,19 @@ unsafe extern "system" fn results_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             });
             if dragging {
                 let _ = ReleaseCapture();
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-            let idx = y_to_index(hwnd, y);
-            if idx >= 0 {
+            if let Some((idx, action)) = double_click_action(line_at(hwnd, y), key_down(VK_CONTROL.0)) {
                 UI.with(|c| {
                     if let Some(u) = c.borrow_mut().as_mut() {
                         u.sel = idx;
                     }
                 });
-                activate_selected(key_down(VK_CONTROL.0));
+                run_act(action);
             }
             LRESULT(0)
         }
@@ -2757,7 +3020,7 @@ unsafe extern "system" fn results_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
 }
 
-/// 绘制无边框命令面板外壳：纯白大搜索区、极浅壳体分类栏、靛蓝放大镜与 Win10 圆角外描边。
+/// 绘制搜索输入区、分类栏和无边框面板的外框。
 unsafe fn paint_frame(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -2799,7 +3062,7 @@ unsafe fn paint_frame(hwnd: HWND) {
                 t.border,
             );
         }
-        // 品牌靛蓝搜索放大镜
+        // 搜索图标沿用目录标题的强调色。
         let mut ir = RECT {
             left: edge + sc_dpi(16),
             top: edge,
@@ -2946,6 +3209,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_file_hits_keep_rank_and_double_click_reveals_the_hit() {
+        let file = |path: &str, is_dir| SearchResult {
+            path: path.to_owned(), name: leaf_of(path).to_owned(), is_dir, match_ranges: Vec::new(),
+        };
+        let (items, rows) = DirectoryRows::group(vec![
+            file(r"E:\甲\报告_v04.pdf", false),
+            file(r"D:\乙\报告_v04.pdf", false),
+            file(r"E:\甲\报告_v03.pdf", false),
+            file(r"D:\乙\成果", true),
+        ]);
+        assert_eq!(rows.file_lines, [1, 2, 4, 5]);
+        assert_eq!(items[1].path, r"E:\甲\报告_v03.pdf");
+        assert_eq!(items[2].path, r"D:\乙\报告_v04.pdf");
+        let geom: ListGeometry = ListGeometry::plain(rows.lines.len() as i32, GROUP_ROW_H, 100);
+        let hit = |y| geom.index_at(y, 2.0 * GROUP_ROW_H as f32).and_then(|i| rows.line(i));
+        // 滚动后屏幕第 2 行是乙组标题，第 3 行是乙目录下的同名文件。
+        assert_eq!(double_click_action(hit(35), false), None);
+        assert_eq!(double_click_action(hit(69), false), Some((2, Act::Activate(false))));
+        assert_eq!(double_click_action(hit(69), true), Some((2, Act::Activate(true))));
+        assert_eq!(double_click_action(hit(2), false), Some((1, Act::Activate(false))));
+        assert!(items[3].is_dir);
+        assert_eq!(double_click_action(rows.line(rows.file_line(3)), false), Some((3, Act::Activate(false))));
+    }
+
     #[test]
     fn drive_ready_message_keeps_selected_file_and_scroll() {
         use std::process::Command;

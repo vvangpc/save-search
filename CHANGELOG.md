@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-09
+
+### 变更
+
+- 搜索结果按父目录分组，组内保留相关性排序。长文件名优先保留尾部版本号和扩展名，悬停可查看完整路径。双击文件会打开所在文件夹并选中该文件，双击文件夹会进入该文件夹。
+- 位置快选按已打开、收藏、最近打开分节，同名目录显示上级目录以便区分。
+- 三个窗口改用暖纸色主题。设置页使用左侧目录导航，较窄时切换为顶部导航。
+
+### 修复
+
+- 切换搜索词或范围后，等待新结果期间，定位和复制操作不会再作用于上一轮结果。
+- 快选浮窗在鼠标停留期间暂缓调整目录顺序。按下与松开鼠标均指向同一路径时才执行跳转，避免后台刷新时选错目录。
+
 ## [0.6.0] - 2026-12-07
 
 ### 新增
@@ -184,7 +197,8 @@
 
 - 首个版本：NTFS 文件搜索、保存和打开对话框位置快选、托盘常驻。
 
-[Unreleased]: https://github.com/vvangpc/save-search/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/vvangpc/save-search/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/vvangpc/save-search/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/vvangpc/save-search/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/vvangpc/save-search/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/vvangpc/save-search/compare/v0.4.0...v0.4.1

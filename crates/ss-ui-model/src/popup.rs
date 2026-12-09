@@ -93,6 +93,48 @@ pub fn leaf_of(path: &str) -> &str {
     }
 }
 
+/// 按显示顺序记录三个来源的首行。正在读取的占位与已打开目录属于同一组。
+pub fn popup_group_heads(entries: &[PopupEntry]) -> [i32; 3] {
+    let mut heads = [-1; 3];
+    for (i, e) in entries.iter().enumerate() {
+        let group = match e.source {
+            EntrySource::Open | EntrySource::Loading => 0,
+            EntrySource::Favorite => 1,
+            EntrySource::Recent => 2,
+        };
+        if heads[group] == -1 {
+            heads[group] = i as i32;
+        }
+    }
+    heads
+}
+
+/// 对同名项，找出足以区分它们的最短父路径后缀。唯一的名称无需额外前缀。
+pub fn popup_parent_hints(entries: &[PopupEntry]) -> Vec<String> {
+    use std::collections::HashMap;
+    let mut same_name = HashMap::<String, Vec<usize>>::new();
+    for (i, entry) in entries.iter().enumerate().filter(|(_, e)| !e.path.is_empty()) {
+        same_name.entry(leaf_of(&entry.path).to_ascii_lowercase()).or_default().push(i);
+    }
+    let mut hints = vec![String::new(); entries.len()];
+    for indexes in same_name.values().filter(|items| items.len() > 1) {
+        let parents: Vec<Vec<&str>> = indexes.iter().map(|&i| {
+            let mut parts: Vec<_> = entries[i].path.trim_end_matches('\\').split('\\')
+                .filter(|part| !part.is_empty()).collect();
+            parts.pop();
+            parts
+        }).collect();
+        for (i, parts) in parents.iter().enumerate() {
+            let shared = parents.iter().enumerate().filter(|(j, _)| *j != i)
+                .map(|(_, other)| parts.iter().rev().zip(other.iter().rev())
+                    .take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count())
+                .max().unwrap_or(0);
+            hints[indexes[i]] = parts[parts.len().saturating_sub(shared + 1)..].join("\\");
+        }
+    }
+    hints
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +203,16 @@ mod tests {
         assert_eq!(leaf_of("D:\\a\\b"), "b");
         assert_eq!(leaf_of("D:\\a\\b\\"), "b");
         assert_eq!(leaf_of("D:\\"), "D:");
+    }
+
+    #[test]
+    fn groups_and_titles_disambiguate_matching_leaf_names() {
+        let entries = initial_entries(
+            &s(&[r"D:\海桐\交付\终稿"]), &s(&[r"E:\单独目录"]),
+            &s(&[r"D:\滨河\交付\终稿"]), true,
+        );
+        assert_eq!(popup_group_heads(&entries), [0, 2, 3]);
+        assert_eq!(popup_parent_hints(&entries), [r"滨河\交付", "", r"海桐\交付", ""]);
+        assert_eq!(popup_group_heads(&entries[2..]), [-1, 0, 1]);
     }
 }
