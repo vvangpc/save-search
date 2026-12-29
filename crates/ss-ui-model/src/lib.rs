@@ -19,7 +19,8 @@ pub use scope::{scope_index, scope_key};
 pub use seq::RequestSeq;
 pub use settings::{index_stats, parse_hotkey, parse_recent_max, parse_result_limit, Hotkey};
 pub use text::{
-    format_date, format_size, highlight_segments, is_partial_selection, parent_of, LocalTime,
+    format_date, format_size, highlight_segments, is_partial_selection, parent_of,
+    split_middle_ellipsis, LocalTime, MiddleEllipsis,
 };
 pub use status::{
     all_drives_label, banner, body, compact, grouped, status_line, Banner, Body, BuildProgress,

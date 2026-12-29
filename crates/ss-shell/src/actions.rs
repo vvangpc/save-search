@@ -33,9 +33,9 @@ use windows::Win32::UI::Shell::{
     SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, PostMessageW, SetForegroundWindow, TrackPopupMenuEx,
-    SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
-    WM_MENUCHAR, WM_NULL,
+    AllowSetForegroundWindow, CreatePopupMenu, DestroyMenu, PostMessageW, SetForegroundWindow,
+    TrackPopupMenuEx, ASFW_ANY, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
+    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
 };
 
 /// 结果操作失败的原因。
@@ -119,6 +119,9 @@ pub fn reveal(path: &str) -> Result<(), ActionError> {
     if Path::new(path).is_dir() {
         return open_deelevated(path);
     }
+    if let Some(res) = crate::arke::try_reveal_file_in_arke(path) {
+        return res;
+    }
     let pidl = Pidl::parse(path, "定位文件")?;
     unsafe { SHOpenFolderAndSelectItems(pidl.0, None, 0) }.map_err(system_error("定位文件"))
 }
@@ -189,24 +192,45 @@ pub fn open_deelevated(path: &str) -> Result<(), ActionError> {
     open_deelevated_with_verb(path, "open")
 }
 
-fn open_deelevated_with_verb(path: &str, verb: &str) -> Result<(), ActionError> {
-    ensure_exists(path)?;
+/// 经由 Explorer 桌面进程以普通用户权限执行命令，并在执行前授予前台激活权限。
+pub(crate) fn shell_execute_deelevated(
+    file: &str,
+    args: &str,
+    working_dir: &str,
+    verb: &str,
+) -> Result<(), ActionError> {
     let shell = desktop_shell_dispatch()
         .map_err(|e| ActionError::ExplorerUnavailable(e.to_string()))?;
-    let working_dir = Path::new(path)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let v_args = if args.is_empty() {
+            VARIANT::default()
+        } else {
+            VARIANT::from(BSTR::from(args))
+        };
         shell.ShellExecute(
-            &BSTR::from(path),
-            &VARIANT::default(),
-            &VARIANT::from(BSTR::from(working_dir.as_str())),
+            &BSTR::from(file),
+            &v_args,
+            &VARIANT::from(BSTR::from(working_dir)),
             &VARIANT::from(BSTR::from(verb)),
             &VARIANT::from(SW_SHOWNORMAL.0),
         )
     }
     .map_err(system_error("打开文件"))
+}
+
+fn open_deelevated_with_verb(path: &str, verb: &str) -> Result<(), ActionError> {
+    ensure_exists(path)?;
+    if verb.eq_ignore_ascii_case("open") && Path::new(path).is_dir() {
+        if let Some(res) = crate::arke::try_open_folder_in_arke(path) {
+            return res;
+        }
+    }
+    let working_dir = Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    shell_execute_deelevated(path, "", &working_dir, verb)
 }
 
 /// 取得运行在 Explorer 进程里的 `Shell.Application` 对象：

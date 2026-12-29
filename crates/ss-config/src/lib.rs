@@ -260,6 +260,16 @@ pub fn record_recent(path: &str) {
     );
 }
 
+/// 按新的上限截断「最近位置」列表（设置页修改保留条数后立即生效）。
+pub fn trim_recent(max: usize) {
+    log_write_error(
+        "recent.json",
+        recent_store().update(|r| {
+            r.truncate(max);
+        }),
+    );
+}
+
 // ---- 设置 ----
 
 /// 快选浮窗的分类底色。颜色为 Windows COLORREF（0x00BBGGRR）。
@@ -274,8 +284,9 @@ pub struct PopupColors {
 
 impl Default for PopupColors {
     fn default() -> Self {
-        // 暖纸底色。已打开 #FCF8EF、收藏 #FBF3E5、最近打开 #F4F5EB。
-        Self { enabled: true, open: 0x00EFF8FC, favorite: 0x00E5F3FB, recent: 0x00EBF5F4 }
+        // 默认关闭彩色底色，采用 FlClash 纯净单色分层；按需开启时默认柔和三色：
+        // 已打开 #EDF4FF、收藏 #FFF4E5、最近打开 #EDF7F0（Windows COLORREF 0x00BBGGRR）。
+        Self { enabled: false, open: 0x00FF_F4ED, favorite: 0x00E5_F4FF, recent: 0x00F0_F7ED }
     }
 }
 

@@ -4,6 +4,7 @@
 //! - 后续：对话框检测（WinEvent）、UIA 导航。
 
 mod actions;
+mod arke;
 mod dialog;
 mod explorer;
 

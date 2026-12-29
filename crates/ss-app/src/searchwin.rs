@@ -1,9 +1,9 @@
-//! 搜索窗口：按父目录组织的紧凑结果列表。
+//! 搜索窗口：FlClash 浅色单色高对比紧凑命令面板（悬浮父目录白卡 + 纯黑胶囊分类轨道）。
 //!
 //! - 无系统标题栏圆角悬浮窗：点击外部失焦自动隐藏（弹出菜单期间保持），顶部空白区可拖动，
-//!   右上角提供设置按钮；Win11 使用系统 DWM 圆角与投影，Win10 自动裁剪圆角与 1px 边框。
-//! - 搜索结果使用 DIBSection 双缓冲平滑虚拟列表，支持命中高亮、已就绪盘先可搜、
-//!   空输入页可点击语法芯片、以及清空搜索框即清除记忆。
+//!   右上角提供范围胶囊与圆形设置按钮；Win11 使用系统 DWM 圆角与投影，Win10 自动裁剪圆角。
+//! - 搜索结果使用 DIBSection 双缓冲平滑虚拟列表：每个父目录为独立无描边纯白圆角卡片，
+//!   长文件名首尾统一命中高亮，支持空输入 Bento 首页即时联动刷新与目录标题露头键盘导航。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,8 +16,9 @@ use ss_core::{Catalog, Category, CategoryCounts, DriveState, Scope, ScopeStatus,
 use ss_ui_model::{
     all_drives_label, banner, body, compact, ease_toward, highlight_segments,
     is_partial_selection, leaf_of, moved, parent_of, reselect, scope_index, scope_key,
-    scroll_from_thumb, scroll_thumb, status_line, Banner, Body, BuildProgress, DriveFailure,
-    ListGeometry, RequestSeq, ScopeProblem, SelMove, ViewInput,
+    scroll_from_thumb, scroll_thumb, split_middle_ellipsis, status_line, Banner, Body,
+    BuildProgress, DriveFailure, ListGeometry, MiddleEllipsis, RequestSeq, ScopeProblem, SelMove,
+    ViewInput,
 };
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -64,16 +65,18 @@ const SCOPE_ID: u32 = 104;
 const SETTINGS_ID: u32 = 105;
 const CAT_BASE: u32 = 300;
 
-/// 逻辑尺寸（96 DPI）。
-const WIN_W: i32 = 760;
-const WIN_H: i32 = 528;
-const RADIUS: i32 = 7;
-const INPUT_H: i32 = 56;
-const BAR_H: i32 = 38;
-const FOOT_H: i32 = 34;
-const BANNER_H: i32 = 34;
-const ITEM_H: i32 = 48;
-const GROUP_ROW_H: i32 = 34;
+/// 逻辑尺寸（96 DPI，紧凑型 FlClash 单色高对比密度）。
+const WIN_W: i32 = 740;
+const WIN_H: i32 = 504;
+const OUTER_PAD: i32 = 10;
+const INPUT_CARD_H: i32 = 44;
+const GAP_Y: i32 = 6;
+const TRACK_H: i32 = 30;
+const TOP_CHROME_H: i32 = OUTER_PAD + INPUT_CARD_H + GAP_Y + TRACK_H + GAP_Y;
+const FOOT_H: i32 = 30;
+const BANNER_H: i32 = 40;
+const ITEM_H: i32 = 42;
+const GROUP_ROW_H: i32 = 32;
 
 const ANIM_TIMER: usize = 1;
 const TOAST_TIMER: usize = 2;
@@ -157,6 +160,8 @@ enum SearchLine {
 struct DirectoryRows {
     lines: Vec<SearchLine>,
     file_lines: Vec<i32>,
+    /// 每个父目录卡片覆盖的可见行闭区间 `(dir_line, last_file_line)`。
+    groups: Vec<(i32, i32)>,
 }
 
 impl DirectoryRows {
@@ -180,14 +185,18 @@ impl DirectoryRows {
         let mut rows = Self {
             lines: Vec::with_capacity(count + groups.len()),
             file_lines: Vec::with_capacity(count),
+            groups: Vec::with_capacity(groups.len()),
         };
         for group in groups {
+            let head_line = rows.lines.len() as i32;
             rows.lines.push(SearchLine::Directory(files.len()));
             for file in group {
                 rows.file_lines.push(rows.lines.len() as i32);
                 rows.lines.push(SearchLine::File(files.len()));
                 files.push(file);
             }
+            let last_line = rows.lines.len() as i32 - 1;
+            rows.groups.push((head_line, last_line));
         }
         (files, rows)
     }
@@ -204,6 +213,23 @@ impl DirectoryRows {
 
     fn file_line(&self, file: i32) -> i32 {
         self.file_lines.get(file as usize).copied().unwrap_or(file)
+    }
+
+    /// 键盘滚动定位锚点：若文件是所属父目录组的首项，向上滚动时把目录标题行一并带入视口。
+    fn visible_anchor_lines(&self, file: i32) -> (i32, i32) {
+        let line = self.file_line(file);
+        if line > 0 && matches!(self.line(line - 1), Some(SearchLine::Directory(_))) {
+            (line - 1, line)
+        } else {
+            (line, line)
+        }
+    }
+
+    fn group_item_count(&self, dir_line: i32) -> usize {
+        self.groups
+            .iter()
+            .find(|&&(head, _)| head == dir_line)
+            .map_or(0, |&(head, last)| (last - head).max(0) as usize)
     }
 }
 
@@ -345,13 +371,13 @@ struct Fonts {
 unsafe fn make_fonts(dpi: i32) -> Fonts {
     let sc = |v: i32| v * dpi / 96;
     Fonts {
-        query: paint::ui_font(sc(17), 500),
-        name: paint::ui_font(sc(14), 600),
-        ui: paint::ui_font(sc(13), 500),
-        path: paint::ui_font(sc(12), 400),
-        mono: paint::mono_font(sc(12), 400),
-        title: paint::ui_font(sc(16), 600),
-        icon: paint::icon_font(sc(16), 400),
+        query: paint::ui_font(sc(15), 500),
+        name: paint::ui_font(sc(13), 600),
+        ui: paint::ui_font(sc(12), 500),
+        path: paint::ui_font(sc(11), 400),
+        mono: paint::mono_font(sc(11), 400),
+        title: paint::ui_font(sc(15), 600),
+        icon: paint::icon_font(sc(14), 400),
         chevron: paint::icon_font(sc(9), 400),
     }
 }
@@ -690,38 +716,51 @@ unsafe fn layout(hwnd: HWND) {
 
     // Win10 下留出 1px 边框安全区，避免子控件覆盖自绘圆角描边
     let edge = if by_sys { 0 } else { 1 };
-    let (input_h, bar_h, foot_h, banner_h) = (
-        sc_dpi(INPUT_H),
-        sc_dpi(BAR_H),
-        sc_dpi(FOOT_H),
-        sc_dpi(BANNER_H),
-    );
-    let pad = sc_dpi(14);
-    let btn_s = sc_dpi(30);
-    let set_x = w - edge - pad - btn_s;
-    let set_y = edge + (input_h - btn_s) / 2;
+    let pad = sc_dpi(OUTER_PAD);
+    let input_card_h = sc_dpi(INPUT_CARD_H);
+    let gap_y = sc_dpi(GAP_Y);
+    let track_h = sc_dpi(TRACK_H);
+    let foot_h = sc_dpi(FOOT_H);
+    let banner_h = sc_dpi(BANNER_H);
+
+    // 顶部独立纯白输入大卡内部布局
+    let card_left = edge + pad;
+    let card_top = edge + pad;
+    let card_right = w - edge - pad;
+    let btn_s = sc_dpi(28);
+    let set_x = card_right - sc_dpi(8) - btn_s;
+    let set_y = card_top + (input_card_h - btn_s) / 2;
     let _ = MoveWindow(settings_btn, set_x, set_y, btn_s, btn_s, true);
 
     let scope_h = sc_dpi(28);
     let scope_x = set_x - sc_dpi(6) - cw;
-    let scope_y = edge + (input_h - scope_h) / 2;
+    let scope_y = card_top + (input_card_h - scope_h) / 2;
     let _ = MoveWindow(scope_btn, scope_x, scope_y, cw, scope_h, true);
 
-    let edit_h = sc_dpi(26);
-    let edit_x = edge + sc_dpi(46);
-    let edit_w = (scope_x - edit_x - sc_dpi(10)).max(sc_dpi(80));
-    let _ = MoveWindow(edit, edit_x, edge + (input_h - edit_h) / 2, edit_w, edit_h, true);
+    let edit_h = sc_dpi(22);
+    let edit_x = card_left + sc_dpi(34);
+    let edit_w = (scope_x - edit_x - sc_dpi(8)).max(sc_dpi(80));
+    let _ = MoveWindow(edit, edit_x, card_top + (input_card_h - edit_h) / 2, edit_w, edit_h, true);
 
-    let tab_h = sc_dpi(26);
-    let tab_y = edge + input_h + (bar_h - tab_h) / 2;
-    layout_tabs(w - edge * 2 - pad * 2, edge + pad, tab_y, tab_h, true);
+    // 分类分段胶囊轨道内部布局
+    let track_top = card_top + input_card_h + gap_y;
+    let tab_inset = sc_dpi(2);
+    let tab_h = track_h - tab_inset * 2;
+    let tab_y = track_top + tab_inset;
+    layout_tabs(
+        (card_right - card_left - tab_inset * 2).max(sc_dpi(120)),
+        card_left + tab_inset,
+        tab_y,
+        tab_h,
+        true,
+    );
 
-    let mut list_y = edge + input_h + bar_h;
+    let mut list_y = edge + sc_dpi(TOP_CHROME_H);
     let inner_w = (w - edge * 2).max(10);
     if has_banner {
         let _ = MoveWindow(banner_wnd, edge, list_y, inner_w, banner_h, true);
         let _ = ShowWindow(banner_wnd, SW_SHOWNA);
-        list_y += banner_h;
+        list_y += banner_h + sc_dpi(4);
     } else {
         let _ = ShowWindow(banner_wnd, SW_HIDE);
     }
@@ -730,7 +769,7 @@ unsafe fn layout(hwnd: HWND) {
     let _ = MoveWindow(foot_wnd, edge, h - edge - foot_h, inner_w, foot_h, true);
 
     if !by_sys {
-        let d = sc_dpi(16);
+        let d = sc_dpi(18);
         let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
         SetWindowRgn(hwnd, Some(rgn), true);
     }
@@ -848,7 +887,6 @@ unsafe fn center(hwnd: HWND) {
         let sh = GetSystemMetrics(SM_CYSCREEN);
         ((sw - w) / 2, (sh - h) / 4)
     };
-    let _ = MoveWindow(hwnd, x, y, w, h, true);
     let _ = MoveWindow(hwnd, x, y, w, h, true);
 }
 
@@ -1090,6 +1128,33 @@ fn on_search_done(done: Done) {
     show_results(done.query, resp.items, [-1, -1], summary, done.keep_position);
 }
 
+/// 外部修改收藏或最近位置后，若搜索窗当前处于空输入首页则立即刷新（修复首页陈旧 BUG）。
+pub fn refresh_home_if_empty() {
+    let empty_now = UI.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|u| get_text(u.edit).trim().is_empty())
+    });
+    if !empty_now {
+        return;
+    }
+    let (rows, heads) = home_rows();
+    let unchanged = UI.with(|c| {
+        c.borrow().as_ref().is_some_and(|u| {
+            u.query_text.is_empty()
+                && u.heads == heads
+                && u.results.len() == rows.len()
+                && u.results
+                    .iter()
+                    .zip(&rows)
+                    .all(|(a, b)| a.path == b.path)
+        })
+    });
+    if !unchanged {
+        show_results(String::new(), rows, heads, Summary::default(), true);
+    }
+}
+
 fn refresh_if_stale() {
     let Some((search, catalog, shown, query_empty, ready)) = UI.with(|c| {
         c.borrow().as_ref().map(|u| {
@@ -1107,7 +1172,9 @@ fn refresh_if_stale() {
     if !unsafe { IsWindowVisible(search) }.as_bool() {
         return;
     }
-    if ready && !query_empty {
+    if query_empty {
+        refresh_home_if_empty();
+    } else if ready {
         let generation = catalog
             .try_read()
             .and_then(|g| g.as_ref().map(|cat| cat.generation()));
@@ -1128,10 +1195,10 @@ fn show_results(
     let Some(list) = UI.with(|c| c.borrow().as_ref().map(|u| u.list)) else {
         return;
     };
-    // 2 列可点击语法芯片卡片的高度
+    // 2 列可点击语法芯片卡片的高度（紧凑 Bento 白卡）
     let hint_rows = HINTS.len().div_ceil(2) as i32;
     let extra_h = if query.is_empty() {
-        sc_dpi(32) + sc_dpi(38) * hint_rows + sc_dpi(14)
+        sc_dpi(34) + sc_dpi(30) * hint_rows + sc_dpi(16)
     } else {
         0
     };
@@ -1270,10 +1337,17 @@ fn update_tab_layout() {
             let mut rc = RECT::default();
             let _ = GetClientRect(search, &mut rc);
             let edge = if by_sys { 0 } else { 1 };
-            let pad = sc_dpi(14);
-            let tab_h = sc_dpi(26);
-            let y = edge + sc_dpi(INPUT_H) + (sc_dpi(BAR_H) - tab_h) / 2;
-            layout_tabs(rc.right - edge * 2 - pad * 2, edge + pad, y, tab_h, false);
+            let pad = sc_dpi(OUTER_PAD);
+            let tab_inset = sc_dpi(2);
+            let track_top = edge + pad + sc_dpi(INPUT_CARD_H) + sc_dpi(GAP_Y);
+            let tab_h = sc_dpi(TRACK_H) - tab_inset * 2;
+            layout_tabs(
+                rc.right - edge * 2 - pad * 2 - tab_inset * 2,
+                edge + pad + tab_inset,
+                track_top + tab_inset,
+                tab_h,
+                false,
+            );
         }
     }
 }
@@ -1623,7 +1697,7 @@ fn tab_width(cat: Category, label: &str) -> i32 {
     let n = count
         .as_deref()
         .map_or(0, |n| sc_dpi(4) + measure_text(font_small, n));
-    measure_text(font_ui, label) + n + sc_dpi(20)
+    measure_text(font_ui, label) + n + sc_dpi(18)
 }
 
 unsafe fn draw_cat_button(dis: &DRAWITEMSTRUCT) {
@@ -1642,14 +1716,14 @@ unsafe fn draw_cat_button(dis: &DRAWITEMSTRUCT) {
             })
         })
         .unwrap_or((false, null_font, null_font, None));
-    let radius = sc_dpi(RADIUS);
     let gap = sc_dpi(4);
     paint::buffered(dis.hDC, dis.rcItem, |hdc, rc| unsafe {
-        paint::fill_rect(hdc, rc, t.shell_bg);
+        let radius = (rc.bottom - rc.top) / 2;
+        paint::fill_rect(hdc, rc, t.track_bg);
         if active {
-            paint::round_rect(hdc, rc, radius, t.accent, None, t.shell_bg);
+            paint::round_rect(hdc, rc, radius, t.accent, None, t.track_bg);
         } else if pressed {
-            paint::round_rect(hdc, rc, radius, t.alt_bg, None, t.shell_bg);
+            paint::round_rect(hdc, rc, radius, t.bg, None, t.track_bg);
         }
         let fg = if active { t.accent_fg } else { t.path_fg };
         let lw = measure_in(hdc, font_ui, label);
@@ -1674,7 +1748,7 @@ unsafe fn draw_cat_button(dis: &DRAWITEMSTRUCT) {
                 right: rc.right,
                 bottom: rc.bottom,
             };
-            let nfg = if active { t.sel_bg } else { t.path_fg };
+            let nfg = if active { t.accent_muted } else { t.path_fg };
             draw_text(hdc, n, &mut nr, nfg, font_small, flags);
         }
     });
@@ -1707,12 +1781,11 @@ unsafe fn draw_scope_button(dis: &DRAWITEMSTRUCT) {
         combo_text(h, send(h, CB_GETCURSEL, 0, 0))
     });
     let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
-    let radius = sc_dpi(RADIUS);
-    let (pad, chev_w) = (sc_dpi(9), sc_dpi(12));
+    let (pad, chev_w) = (sc_dpi(10), sc_dpi(11));
     paint::buffered(dis.hDC, dis.rcItem, |hdc, rc| unsafe {
         paint::fill_rect(hdc, rc, t.bg);
-        let fill = if pressed { t.sel_bg } else { t.shell_bg };
-        paint::round_rect(hdc, rc, radius, fill, Some(t.border), t.bg);
+        let fill = if pressed { t.hover_bg } else { t.alt_bg };
+        paint::round_rect(hdc, rc, (rc.bottom - rc.top) / 2, fill, None, t.bg);
         let mut tr = RECT {
             left: rc.left + pad,
             top: rc.top,
@@ -1752,14 +1825,14 @@ unsafe fn draw_settings_button(dis: &DRAWITEMSTRUCT) {
         .unwrap_or(HFONT(std::ptr::null_mut()));
     paint::buffered(dis.hDC, dis.rcItem, |hdc, rc| unsafe {
         paint::fill_rect(hdc, rc, t.bg);
-        let fill = if pressed { t.sel_bg } else { t.shell_bg };
-        paint::round_rect(hdc, rc, sc_dpi(RADIUS), fill, Some(t.border), t.bg);
+        let fill = if pressed { t.accent } else { t.alt_bg };
+        paint::round_rect(hdc, rc, (rc.bottom - rc.top) / 2, fill, None, t.bg);
         let mut r = rc;
         draw_text(
             hdc,
             "\u{E713}",
             &mut r,
-            if pressed { t.accent } else { t.path_fg },
+            if pressed { t.accent_fg } else { t.fg },
             icon,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
@@ -1919,31 +1992,35 @@ fn set_sel(list: HWND, idx: i32) {
 }
 
 fn ensure_visible(list: HWND, idx: i32) {
-    let (target, line) = UI.with(|c| c.borrow().as_ref().map_or((0.0, idx), |u| {
-        (u.target_y, u.directory_rows.file_line(idx))
-    }));
-    let new_t = geometry(list).ensure_visible(line, target);
+    let (target, top_line, bottom_line) = UI.with(|c| {
+        c.borrow().as_ref().map_or((0.0, idx, idx), |u| {
+            let (top, bottom) = u.directory_rows.visible_anchor_lines(idx);
+            (u.target_y, top, bottom)
+        })
+    });
+    let g = geometry(list);
+    // 先把文件本身滚入底部视野，再确保组首项上方的父目录标题行同样可见（修复 BUG 3）。
+    let after_bottom = g.ensure_visible(bottom_line, target);
+    let new_t = g.ensure_visible(top_line, after_bottom);
     if (new_t - target).abs() > 0.5 {
         set_target(list, new_t);
     }
 }
 
+/// 在给定起始 `x` 处依次绘制带命中高亮底块的文字分段，返回绘制结束后的 `x`。
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_name(
+unsafe fn draw_segments(
     hdc: HDC,
-    r: &SearchResult,
-    suffix: &str,
+    segments: &[(&str, bool)],
+    mut x: i32,
     rect: RECT,
     fg: u32,
     font: HFONT,
     mark: u32,
     row_bg: u32,
-) {
+) -> i32 {
     let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-    let mut x = rect.left;
-    let segments = highlight_segments(&r.name, &r.match_ranges);
-    let suffix_seg = (suffix, false);
-    for (text, hit) in segments.iter().chain(std::iter::once(&suffix_seg)) {
+    for (text, hit) in segments {
         if text.is_empty() {
             continue;
         }
@@ -1958,7 +2035,7 @@ unsafe fn draw_name(
             bottom: rect.bottom,
         };
         if *hit {
-            let h = sc_dpi(19);
+            let h = sc_dpi(17);
             let top = rect.top + (rect.bottom - rect.top - h) / 2;
             let bg = RECT {
                 left: (sr.left - 1).max(rect.left),
@@ -1971,6 +2048,25 @@ unsafe fn draw_name(
         draw_text(hdc, text, &mut sr, fg, font, flags);
         x += w;
     }
+    x
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_name(
+    hdc: HDC,
+    r: &SearchResult,
+    suffix: &str,
+    rect: RECT,
+    fg: u32,
+    font: HFONT,
+    mark: u32,
+    row_bg: u32,
+) {
+    let mut segments = highlight_segments(&r.name, &r.match_ranges);
+    if !suffix.is_empty() {
+        segments.push((suffix, false));
+    }
+    draw_segments(hdc, &segments, rect.left, rect, fg, font, mark, row_bg);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1981,16 +2077,18 @@ unsafe fn draw_one(
     row_meta: Option<&RowMeta>,
     selected: bool,
     hover: bool,
+    is_fav: bool,
     t: &Theme,
     fname: HFONT,
     fpath: HFONT,
     fmono: HFONT,
+    ficon: HFONT,
 ) {
-    let inset = sc_dpi(8);
+    let pad = sc_dpi(OUTER_PAD + 6);
     let band = RECT {
-        left: rect.left + inset,
+        left: rect.left + pad,
         top: rect.top + sc_dpi(2),
-        right: rect.right - inset,
+        right: rect.right - pad,
         bottom: rect.bottom - sc_dpi(2),
     };
     let row_bg = if selected {
@@ -1998,14 +2096,24 @@ unsafe fn draw_one(
     } else if hover {
         t.hover_bg
     } else {
-        t.bg
+        t.alt_bg
     };
-    if row_bg != t.bg {
-        paint::round_rect(hdc, band, sc_dpi(8), row_bg, None, t.bg);
+    paint::round_rect(hdc, band, sc_dpi(9), row_bg, None, t.bg);
+
+    if selected {
+        let ind_h = sc_dpi(16);
+        let ind_y = band.top + (band.bottom - band.top - ind_h) / 2;
+        let ind = RECT {
+            left: band.left + sc_dpi(4),
+            top: ind_y,
+            right: band.left + sc_dpi(7),
+            bottom: ind_y + ind_h,
+        };
+        paint::round_rect(hdc, ind, sc_dpi(2), t.accent, None, row_bg);
     }
 
-    // 左侧 28×28 圆角图标托盘
-    let tray_s = sc_dpi(28);
+    // 紧凑 24×24 圆角图标托盘（收藏项使用纯黑底白书签）
+    let tray_s = sc_dpi(24);
     let tray_x = band.left + sc_dpi(10);
     let tray_y = band.top + (band.bottom - band.top - tray_s) / 2;
     let tray_rc = RECT {
@@ -2014,57 +2122,37 @@ unsafe fn draw_one(
         right: tray_x + tray_s,
         bottom: tray_y + tray_s,
     };
-    let tray_bg = if selected { t.bg } else { t.shell_bg };
-    paint::round_rect(hdc, tray_rc, sc_dpi(6), tray_bg, None, row_bg);
+    let tray_bg = if is_fav { t.accent } else { t.bg };
+    paint::round_rect(hdc, tray_rc, sc_dpi(7), tray_bg, None, row_bg);
 
-    let icon = sc_dpi(16);
-    let icx = tray_x + (tray_s - icon) / 2;
-    let icy = tray_y + (tray_s - icon) / 2;
-    if let Some(hicon) = icons::icon_for(&r.name, r.is_dir) {
-        let _ = DrawIconEx(hdc, icx, icy, hicon, icon, icon, 0, None, DI_NORMAL);
+    if is_fav {
+        let mut ir = tray_rc;
+        draw_text(
+            hdc,
+            "\u{E8A4}",
+            &mut ir,
+            t.accent_fg,
+            ficon,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    } else {
+        let icon = sc_dpi(14);
+        let icx = tray_x + (tray_s - icon) / 2;
+        let icy = tray_y + (tray_s - icon) / 2;
+        if let Some(hicon) = icons::icon_for(&r.name, r.is_dir) {
+            let _ = DrawIconEx(hdc, icx, icy, hicon, icon, icon, 0, None, DI_NORMAL);
+        }
     }
 
-    let tx = tray_rc.right + sc_dpi(10);
+    let tx = tray_rc.right + sc_dpi(8);
     let gone = matches!(row_meta, Some(RowMeta::Gone));
-    let mut right = band.right - sc_dpi(12);
+    let mut right = band.right - sc_dpi(10);
     let mid = band.top + (band.bottom - band.top) / 2;
 
-    if let Some(RowMeta::Info { size, modified }) = row_meta {
-        let meta_w = sc_dpi(94);
-        let col = right - meta_w;
-        let flags = DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        if size.is_empty() {
-            let mut tr = RECT {
-                left: col,
-                top: band.top,
-                right,
-                bottom: band.bottom,
-            };
-            draw_text(hdc, modified, &mut tr, t.path_fg, fpath, flags);
-        } else {
-            let mut tr = RECT {
-                left: col,
-                top: band.top + sc_dpi(4),
-                right,
-                bottom: mid + sc_dpi(1),
-            };
-            draw_text(hdc, size, &mut tr, t.fg, fmono, flags);
-            let mut tr = RECT {
-                left: col,
-                top: mid - sc_dpi(1),
-                right,
-                bottom: band.bottom - sc_dpi(4),
-            };
-            draw_text(hdc, modified, &mut tr, t.path_fg, fpath, flags);
-        }
-        right = col - sc_dpi(10);
-    }
-
-    // 在首页选中的位置行右侧显示定位键提示。
-    if selected && !gone && right - tx > sc_dpi(220) {
+    if selected && !gone && right - tx > sc_dpi(200) {
         let badge_txt = "↵ 定位";
         let bw = measure_in(hdc, fmono, badge_txt) + sc_dpi(12);
-        let bh = sc_dpi(20);
+        let bh = sc_dpi(18);
         let by = band.top + (band.bottom - band.top - bh) / 2;
         let brc = RECT {
             left: right - bw,
@@ -2072,24 +2160,24 @@ unsafe fn draw_one(
             right,
             bottom: by + bh,
         };
-        paint::round_rect(hdc, brc, sc_dpi(5), t.bg, Some(t.border), row_bg);
+        paint::round_rect(hdc, brc, bh / 2, t.accent, None, row_bg);
         let mut br = brc;
         draw_text(
             hdc,
             badge_txt,
             &mut br,
-            t.accent,
+            t.accent_fg,
             fmono,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
-        right = brc.left - sc_dpi(10);
+        right = brc.left - sc_dpi(8);
     }
 
     let name_rect = RECT {
         left: tx,
-        top: band.top + sc_dpi(4),
+        top: band.top + sc_dpi(2),
         right,
-        bottom: mid + sc_dpi(2),
+        bottom: mid + sc_dpi(1),
     };
     let name_fg = if gone { t.path_fg } else { t.fg };
     draw_name(
@@ -2104,9 +2192,9 @@ unsafe fn draw_one(
     );
     let mut path_rect = RECT {
         left: tx,
-        top: mid,
+        top: mid - sc_dpi(1),
         right,
-        bottom: band.bottom - sc_dpi(4),
+        bottom: band.bottom - sc_dpi(2),
     };
     draw_text(
         hdc,
@@ -2120,63 +2208,256 @@ unsafe fn draw_one(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_file_line(
-    hdc: HDC, rect: RECT, file: &SearchResult, meta: Option<&RowMeta>,
-    selected: bool, hovered: bool, t: &Theme, name_font: HFONT, small_font: HFONT,
+    hdc: HDC,
+    rect: RECT,
+    file: &SearchResult,
+    meta: Option<&RowMeta>,
+    selected: bool,
+    hovered: bool,
+    t: &Theme,
+    name_font: HFONT,
+    small_font: HFONT,
+    mono_font: HFONT,
 ) {
     let band = RECT {
-        left: rect.left + sc_dpi(12), right: rect.right - sc_dpi(12),
-        top: rect.top + sc_dpi(1), bottom: rect.bottom - sc_dpi(1),
+        left: rect.left + sc_dpi(OUTER_PAD + 6),
+        right: rect.right - sc_dpi(OUTER_PAD + 6),
+        top: rect.top + sc_dpi(1),
+        bottom: rect.bottom - sc_dpi(1),
     };
-    let fill = if selected { t.sel_bg } else if hovered { t.hover_bg } else { t.bg };
+    let fill = if selected {
+        t.sel_bg
+    } else if hovered {
+        t.alt_bg
+    } else {
+        t.bg
+    };
     if selected || hovered {
-        paint::round_rect(hdc, band, sc_dpi(5), fill, None, t.bg);
+        paint::round_rect(hdc, band, sc_dpi(8), fill, None, t.bg);
     }
-    let icon = sc_dpi(16);
-    let x = band.left + sc_dpi(18);
+    if selected {
+        let ind_h = sc_dpi(14);
+        let ind_y = band.top + (band.bottom - band.top - ind_h) / 2;
+        let ind = RECT {
+            left: band.left + sc_dpi(5),
+            top: ind_y,
+            right: band.left + sc_dpi(8),
+            bottom: ind_y + ind_h,
+        };
+        paint::round_rect(hdc, ind, sc_dpi(2), t.accent, None, fill);
+    }
+    // 紧凑 20×20 圆角图标托盘
+    let tray_s = sc_dpi(20);
+    let tray_x = band.left + sc_dpi(12);
+    let tray_y = band.top + (band.bottom - band.top - tray_s) / 2;
+    let tray_rc = RECT {
+        left: tray_x,
+        top: tray_y,
+        right: tray_x + tray_s,
+        bottom: tray_y + tray_s,
+    };
+    let tray_bg = if selected { t.bg } else { t.alt_bg };
+    paint::round_rect(hdc, tray_rc, sc_dpi(6), tray_bg, None, fill);
+    let icon = sc_dpi(14);
     if let Some(hicon) = icons::icon_for(&file.name, file.is_dir) {
-        let _ = DrawIconEx(hdc, x, band.top + (band.bottom - band.top - icon) / 2,
-            hicon, icon, icon, 0, None, DI_NORMAL);
+        let _ = DrawIconEx(
+            hdc,
+            tray_x + (tray_s - icon) / 2,
+            tray_y + (tray_s - icon) / 2,
+            hicon,
+            icon,
+            icon,
+            0,
+            None,
+            DI_NORMAL,
+        );
     }
-    let mut info = RECT { left: band.right - sc_dpi(92), right: band.right - sc_dpi(10), ..band };
+
+    let mut info = RECT {
+        left: band.right - sc_dpi(78),
+        right: band.right - sc_dpi(8),
+        ..band
+    };
+    let gone = matches!(meta, Some(RowMeta::Gone));
     let (label, name_fg) = match meta {
-        Some(RowMeta::Gone) => ("已不存在", t.path_fg),
-        Some(RowMeta::Info { size, modified }) => (if size.is_empty() { modified.as_str() } else { size.as_str() }, t.fg),
+        Some(RowMeta::Gone) => ("已不存在", t.muted_fg),
+        Some(RowMeta::Info { size, modified }) => {
+            (if size.is_empty() { modified.as_str() } else { size.as_str() }, t.fg)
+        }
         None => ("", t.fg),
     };
-    draw_text(hdc, label, &mut info, t.path_fg, small_font, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    let name = RECT { left: x + icon + sc_dpi(9), right: info.left - sc_dpi(8), ..band };
-    if name.right <= name.left { return; }
-    if measure_in(hdc, name_font, &file.name) <= name.right - name.left {
-        draw_name(hdc, file, "", name, name_fg, name_font, t.mark, fill);
+    draw_text(
+        hdc,
+        label,
+        &mut info,
+        t.path_fg,
+        mono_font,
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    let mut name_right = info.left - sc_dpi(8);
+    if selected && !gone && name_right - (tray_rc.right + sc_dpi(8)) > sc_dpi(200) {
+        let badge = "↵ 定位";
+        let bw = measure_in(hdc, mono_font, badge) + sc_dpi(10);
+        let bh = sc_dpi(18);
+        let by = band.top + (band.bottom - band.top - bh) / 2;
+        let brc = RECT {
+            left: name_right - bw,
+            top: by,
+            right: name_right,
+            bottom: by + bh,
+        };
+        paint::round_rect(hdc, brc, bh / 2, t.accent, None, fill);
+        let mut br = brc;
+        draw_text(
+            hdc,
+            badge,
+            &mut br,
+            t.accent_fg,
+            mono_font,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        name_right = brc.left - sc_dpi(8);
+    }
+
+    let name = RECT {
+        left: tray_rc.right + sc_dpi(8),
+        right: name_right,
+        ..band
+    };
+    let avail_w = name.right - name.left;
+    if avail_w <= 0 {
         return;
     }
-    // 保留尾部版本号和扩展名。前段仍走命中分段，末段始终落在固定的名称列内。
-    let tail = file.name.char_indices().rev().nth(11).map_or(file.name.as_str(), |(i, _)| &file.name[i..]);
-    let tail_w = measure_in(hdc, name_font, tail);
-    let split = (name.right - tail_w).max(name.left);
-    draw_name(hdc, file, "", RECT { right: split, ..name }, name_fg, name_font, t.mark, fill);
-    let mut end = RECT { left: split, ..name };
-    draw_text(hdc, tail, &mut end, name_fg, name_font, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    let ellipsis = "…";
+    let ellipsis_w = measure_in(hdc, name_font, ellipsis) + sc_dpi(2);
+    // 首尾统一命中高亮 + 单一省略号，彻底修复尾部无高亮与边界重字/漏省略号（BUG 2）。
+    match split_middle_ellipsis(
+        &file.name,
+        &file.match_ranges,
+        12,
+        avail_w,
+        ellipsis_w,
+        |s| measure_in(hdc, name_font, s),
+    ) {
+        MiddleEllipsis::Full(segs) => {
+            draw_segments(hdc, &segs, name.left, name, name_fg, name_font, t.mark, fill);
+        }
+        MiddleEllipsis::Split { head, tail } => {
+            let x = draw_segments(hdc, &head, name.left, name, name_fg, name_font, t.mark, fill);
+            let mut er = RECT {
+                left: x + sc_dpi(1),
+                right: (x + ellipsis_w).min(name.right),
+                ..name
+            };
+            draw_text(
+                hdc,
+                ellipsis,
+                &mut er,
+                t.muted_fg,
+                name_font,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            draw_segments(
+                hdc,
+                &tail,
+                x + ellipsis_w,
+                name,
+                name_fg,
+                name_font,
+                t.mark,
+                fill,
+            );
+        }
+    }
+    let _ = small_font;
 }
 
-unsafe fn draw_directory_line(hdc: HDC, rect: RECT, parent: &str, t: &Theme, label_font: HFONT, path_font: HFONT) {
-    let x = rect.left + sc_dpi(15);
-    let icon = sc_dpi(15);
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_directory_line(
+    hdc: HDC,
+    rect: RECT,
+    parent: &str,
+    count: usize,
+    is_first_card: bool,
+    t: &Theme,
+    label_font: HFONT,
+    path_font: HFONT,
+) {
+    let top_pad = sc_dpi(if is_first_card { 3 } else { 6 });
+    let header_rc = RECT {
+        top: rect.top + top_pad,
+        bottom: rect.bottom,
+        ..rect
+    };
+    let tray_s = sc_dpi(19);
+    let tray_x = rect.left + sc_dpi(OUTER_PAD + 8);
+    let tray_y = header_rc.top + (header_rc.bottom - header_rc.top - tray_s) / 2;
+    let tray_rc = RECT {
+        left: tray_x,
+        top: tray_y,
+        right: tray_x + tray_s,
+        bottom: tray_y + tray_s,
+    };
+    paint::round_rect(hdc, tray_rc, sc_dpi(6), t.alt_bg, None, t.bg);
+    let icon = sc_dpi(13);
     if let Some(hicon) = icons::icon_for("", true) {
-        let _ = DrawIconEx(hdc, x, rect.top + (rect.bottom - rect.top - icon) / 2,
-            hicon, icon, icon, 0, None, DI_NORMAL);
+        let _ = DrawIconEx(
+            hdc,
+            tray_x + (tray_s - icon) / 2,
+            tray_y + (tray_s - icon) / 2,
+            hicon,
+            icon,
+            icon,
+            0,
+            None,
+            DI_NORMAL,
+        );
     }
-    let left = x + icon + sc_dpi(9);
-    let right = rect.right - sc_dpi(19);
+    let mut right = rect.right - sc_dpi(OUTER_PAD + 10);
+    if count > 0 {
+        let cnt_txt = format!("{count} 项");
+        let cw = measure_in(hdc, path_font, &cnt_txt) + sc_dpi(4);
+        let mut cr = RECT {
+            left: right - cw,
+            right,
+            ..header_rc
+        };
+        draw_text(
+            hdc,
+            &cnt_txt,
+            &mut cr,
+            t.muted_fg,
+            path_font,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        right = cr.left - sc_dpi(8);
+    }
+    let left = tray_rc.right + sc_dpi(7);
     let leaf = leaf_of(parent);
     let width = measure_in(hdc, label_font, leaf).min((right - left).max(0) / 2);
-    let mut label = RECT { left, right: left + width, ..rect };
+    let mut label = RECT {
+        left,
+        right: left + width,
+        ..header_rc
+    };
     let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
     draw_text(hdc, leaf, &mut label, t.fg, label_font, flags | DT_END_ELLIPSIS);
     let ancestor = parent_of(parent);
     if ancestor != parent {
-        let mut path = RECT { left: left + width + sc_dpi(12), right, ..rect };
-        draw_text(hdc, ancestor, &mut path, t.path_fg, path_font, flags | DT_PATH_ELLIPSIS);
+        let mut path = RECT {
+            left: left + width + sc_dpi(8),
+            right,
+            ..header_rc
+        };
+        draw_text(
+            hdc,
+            ancestor,
+            &mut path,
+            t.path_fg,
+            path_font,
+            flags | DT_PATH_ELLIPSIS,
+        );
     }
 }
 
@@ -2249,7 +2530,7 @@ unsafe fn paint_list(list: HWND) {
     let t = theme::current();
     let g = geometry(list);
     let null_font = HFONT(std::ptr::null_mut());
-    let (scroll_y, sel, hover, fname, fpath, fmono, ftitle, view_body) = UI.with(|c| {
+    let (scroll_y, sel, hover, fname, fpath, fmono, ftitle, ficon, view_body) = UI.with(|c| {
         c.borrow()
             .as_ref()
             .map(|u| {
@@ -2261,6 +2542,7 @@ unsafe fn paint_list(list: HWND) {
                     u.font_path,
                     u.font_mono,
                     u.font_title,
+                    u.font_icon,
                     u.view_body,
                 )
             })
@@ -2272,11 +2554,12 @@ unsafe fn paint_list(list: HWND) {
                 null_font,
                 null_font,
                 null_font,
+                null_font,
                 Body::Home,
             ))
     });
     paint::buffered(hdc, rc, |mem, lrc| unsafe {
-        paint::fill_rect(mem, lrc, t.bg);
+        paint::fill_rect(mem, lrc, t.shell_bg);
         SetBkMode(mem, TRANSPARENT);
         if let Some(hits) = paint_message(mem, lrc, view_body, &t, ftitle, fpath) {
             UI.with(|c| {
@@ -2288,11 +2571,60 @@ unsafe fn paint_list(list: HWND) {
         }
         let mut list_hits: Vec<(RECT, Act)> = Vec::new();
         let Some((results, rows)) = UI.with(|c| {
-            c.borrow().as_ref().map(|u| (u.results.clone(), u.directory_rows.clone()))
+            c.borrow()
+                .as_ref()
+                .map(|u| (u.results.clone(), u.directory_rows.clone()))
         }) else {
             return;
         };
         let sy = scroll_y as i32;
+        let pad = sc_dpi(OUTER_PAD);
+        let has_thumb = scroll_thumb(g.total(), g.view_h, scroll_y, sc_dpi(28));
+        let card_right = lrc.right - pad - if has_thumb.is_some() { sc_dpi(6) } else { 0 };
+        let content_rc = RECT {
+            right: if has_thumb.is_some() { lrc.right - sc_dpi(6) } else { lrc.right },
+            ..lrc
+        };
+
+        // 先为各分组绘制无描边悬浮纯白圆角卡片
+        if view_body == Body::Results {
+            if let Some((first, last)) = g.visible(scroll_y) {
+                for &(head_line, last_line) in &rows.groups {
+                    if last_line < first || head_line > last {
+                        continue;
+                    }
+                    let top_gap = sc_dpi(if head_line == 0 { 1 } else { 5 });
+                    let card_rc = RECT {
+                        left: pad,
+                        top: g.row_top(head_line) - sy + top_gap,
+                        right: card_right,
+                        bottom: g.row_top(last_line) + g.item_h - sy + sc_dpi(2),
+                    };
+                    paint::round_rect(mem, card_rc, sc_dpi(13), t.bg, None, t.shell_bg);
+                }
+            }
+        } else if view_body == Body::Home {
+            // 为「最近位置」和「收藏」各自铺设独立纯白圆角卡片
+            let groups = [
+                (g.heads[0], if g.heads[1] >= 0 { g.heads[1] - 1 } else { g.count - 1 }),
+                (g.heads[1], g.count - 1),
+            ];
+            for (start, end) in groups {
+                if start < 0 || end < start {
+                    continue;
+                }
+                let card_rc = RECT {
+                    left: pad,
+                    top: g.row_top(start) - g.header_h - sy + sc_dpi(3),
+                    right: card_right,
+                    bottom: g.row_top(end) + g.item_h - sy + sc_dpi(4),
+                };
+                if card_rc.bottom > lrc.top && card_rc.top < lrc.bottom {
+                    paint::round_rect(mem, card_rc, sc_dpi(14), t.bg, None, t.shell_bg);
+                }
+            }
+        }
+
         let mut missing: Vec<String> = Vec::new();
         if let Some((first, last)) = g.visible(scroll_y) {
             for i in first..=last {
@@ -2300,21 +2632,24 @@ unsafe fn paint_list(list: HWND) {
                 let item_rect = RECT {
                     left: 0,
                     top: y,
-                    right: lrc.right,
+                    right: content_rc.right,
                     bottom: y + g.item_h,
                 };
                 let index = match rows.line(i) {
                     Some(SearchLine::File(index)) => index,
                     Some(SearchLine::Directory(index)) => {
                         let path = parent_of(&results[index].path);
-                        draw_directory_line(mem, item_rect, path, &t, fname, fpath);
+                        let cnt = rows.group_item_count(i);
+                        draw_directory_line(mem, item_rect, path, cnt, i == 0, &t, fname, fpath);
                         continue;
                     }
                     None => continue,
                 };
                 let file = &results[index];
                 let row_meta = UI.with(|c| {
-                    c.borrow().as_ref().and_then(|u| u.metas.get(&file.path).cloned())
+                    c.borrow()
+                        .as_ref()
+                        .and_then(|u| u.metas.get(&file.path).cloned())
                 });
                 if row_meta.is_none() {
                     missing.push(file.path.clone());
@@ -2322,26 +2657,50 @@ unsafe fn paint_list(list: HWND) {
                 let selected = index as i32 == sel;
                 let hovered = index as i32 == hover;
                 if view_body == Body::Home {
-                    draw_one(mem, item_rect, file, row_meta.as_deref(), selected,
-                        hovered, &t, fname, fpath, fmono);
+                    let is_fav = g.heads[1] >= 0 && (index as i32) >= g.heads[1];
+                    draw_one(
+                        mem,
+                        item_rect,
+                        file,
+                        row_meta.as_deref(),
+                        selected,
+                        hovered,
+                        is_fav,
+                        &t,
+                        fname,
+                        fpath,
+                        fmono,
+                        ficon,
+                    );
                 } else {
-                    draw_file_line(mem, item_rect, file, row_meta.as_deref(), selected,
-                        hovered, &t, fname, fpath);
+                    draw_file_line(
+                        mem,
+                        item_rect,
+                        file,
+                        row_meta.as_deref(),
+                        selected,
+                        hovered,
+                        &t,
+                        fname,
+                        fpath,
+                        fmono,
+                    );
                 }
             }
         }
         if view_body == Body::Home {
-            for (head, title) in g.heads.iter().zip(["最近位置", "收藏"]) {
+            for (head, title) in g.heads.iter().zip(["最近位置", "收藏夹"]) {
                 if *head >= 0 {
                     let top = g.row_top(*head) - g.header_h - sy;
-                    paint_group_title(mem, lrc, top, g.header_h, title, &t, fpath);
+                    paint_group_title(mem, content_rc, top, g.header_h, title, &t, fname);
                 }
             }
             paint_hints(
                 mem,
-                lrc,
-                g.row_top(g.count) - sy,
+                content_rc,
+                g.row_top(g.count) - sy + sc_dpi(6),
                 &t,
+                fname,
                 fpath,
                 fmono,
                 &mut list_hits,
@@ -2352,8 +2711,8 @@ unsafe fn paint_list(list: HWND) {
                 u.list_hits = list_hits;
             }
         });
-        if let Some((top, h)) = scroll_thumb(g.total(), g.view_h, scroll_y, sc_dpi(28)) {
-            let w = sc_dpi(5);
+        if let Some((top, h)) = has_thumb {
+            let w = sc_dpi(4);
             let x = lrc.right - w - sc_dpi(3);
             let thumb = RECT {
                 left: x,
@@ -2361,7 +2720,7 @@ unsafe fn paint_list(list: HWND) {
                 right: x + w,
                 bottom: top + h - sc_dpi(2),
             };
-            paint::round_rect(mem, thumb, w, t.thumb, None, t.bg);
+            paint::round_rect(mem, thumb, w, t.thumb, None, t.shell_bg);
         }
         meta::request(missing);
     });
@@ -2408,48 +2767,54 @@ unsafe fn paint_message(
             )
         }
     };
+    let pad = sc_dpi(OUTER_PAD);
+    let card = RECT {
+        left: rc.left + pad,
+        top: rc.top + sc_dpi(2),
+        right: rc.right - pad,
+        bottom: (rc.top + sc_dpi(196)).min(rc.bottom - pad),
+    };
+    paint::round_rect(hdc, card, sc_dpi(16), t.bg, None, t.shell_bg);
+
     let flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-    let top = rc.top + sc_dpi(60);
+    let top = card.top + sc_dpi(42);
     let side = sc_dpi(24);
     let mut r = RECT {
-        left: rc.left + side,
+        left: card.left + side,
         top,
-        right: rc.right - side,
-        bottom: top + sc_dpi(26),
+        right: card.right - side,
+        bottom: top + sc_dpi(24),
     };
     draw_text(hdc, &title, &mut r, t.fg, ftitle, flags);
     let mut r = RECT {
-        left: rc.left + side,
-        top: top + sc_dpi(30),
-        right: rc.right - side,
-        bottom: top + sc_dpi(52),
+        left: card.left + side,
+        top: top + sc_dpi(28),
+        right: card.right - side,
+        bottom: top + sc_dpi(48),
     };
     draw_text(hdc, sub, &mut r, t.path_fg, fsub, flags);
 
     let gap = sc_dpi(8);
-    let pad = sc_dpi(16);
+    let bpad = sc_dpi(16);
     let widths: Vec<i32> = actions
         .iter()
-        .map(|(l, _)| measure_in(hdc, fsub, l) + pad * 2)
+        .map(|(l, _)| measure_in(hdc, fsub, l) + bpad * 2)
         .collect();
     let total: i32 = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1).max(0);
-    let mut x = (rc.right - rc.left - total) / 2;
-    let y = top + sc_dpi(68);
+    let mut x = (card.left + card.right - total) / 2;
+    let y = top + sc_dpi(62);
     let mut hits = Vec::new();
     for (i, ((label, act), w)) in actions.into_iter().zip(&widths).enumerate() {
+        let bh = sc_dpi(28);
         let b = RECT {
             left: x,
             top: y,
             right: x + w,
-            bottom: y + sc_dpi(30),
+            bottom: y + bh,
         };
         let primary = i == 0;
-        let radius = sc_dpi(RADIUS);
-        if primary {
-            paint::round_rect(hdc, b, radius, t.accent, None, t.bg);
-        } else {
-            paint::round_rect(hdc, b, radius, t.shell_bg, Some(t.border), t.bg);
-        }
+        let fill = if primary { t.accent } else { t.alt_bg };
+        paint::round_rect(hdc, b, bh / 2, fill, None, t.bg);
         let mut lr = b;
         draw_text(
             hdc,
@@ -2475,68 +2840,102 @@ unsafe fn paint_group_title(
     font: HFONT,
 ) {
     let mut r = RECT {
-        left: rc.left + sc_dpi(16),
+        left: rc.left + sc_dpi(OUTER_PAD + 10),
         top: top + sc_dpi(6),
-        right: rc.right - sc_dpi(16),
+        right: rc.right - sc_dpi(OUTER_PAD + 10),
         bottom: top + h,
     };
     draw_text(
         hdc,
         title,
         &mut r,
-        t.path_fg,
+        t.fg,
         font,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
 }
 
-/// 空输入页底部可点击的 2 列语法芯片卡片。
+/// 空输入页底部可点击的 2 列语法芯片纯白卡片。
+#[allow(clippy::too_many_arguments)]
 unsafe fn paint_hints(
     hdc: HDC,
     rc: RECT,
     top: i32,
     t: &Theme,
+    fhead: HFONT,
     font: HFONT,
     fmono: HFONT,
     hits: &mut Vec<(RECT, Act)>,
 ) {
-    let title_h = sc_dpi(30);
-    paint_group_title(hdc, rc, top, title_h, "搜索语法（点击一键填入）", t, font);
-    let pad = sc_dpi(14);
-    let gap = sc_dpi(8);
-    let card_h = sc_dpi(32);
-    let row_step = sc_dpi(38);
-    let col_w = ((rc.right - rc.left - pad * 2 - gap) / 2).max(sc_dpi(140));
+    let pad = sc_dpi(OUTER_PAD);
+    let inner_pad = sc_dpi(8);
+    let title_h = sc_dpi(26);
+    let gap = sc_dpi(6);
+    let chip_h = sc_dpi(26);
+    let row_step = sc_dpi(30);
+    let rows = HINTS.len().div_ceil(2) as i32;
+    let card = RECT {
+        left: rc.left + pad,
+        top,
+        right: rc.right - pad,
+        bottom: top + title_h + rows * row_step + sc_dpi(6),
+    };
+    paint::round_rect(hdc, card, sc_dpi(14), t.bg, None, t.shell_bg);
+
+    let mut hr = RECT {
+        left: card.left + sc_dpi(10),
+        top: card.top + sc_dpi(4),
+        right: card.right - sc_dpi(10),
+        bottom: card.top + title_h,
+    };
+    draw_text(
+        hdc,
+        "搜索语法速查",
+        &mut hr,
+        t.fg,
+        fhead,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        hdc,
+        "点击一键填入",
+        &mut hr,
+        t.path_fg,
+        font,
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    let col_w = ((card.right - card.left - inner_pad * 2 - gap) / 2).max(sc_dpi(130));
     let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
 
     for (idx, &(code, desc)) in HINTS.iter().enumerate() {
         let row = (idx / 2) as i32;
         let col = (idx % 2) as i32;
-        let x = rc.left + pad + col * (col_w + gap);
-        let y = top + title_h + row * row_step;
-        let card = RECT {
+        let x = card.left + inner_pad + col * (col_w + gap);
+        let y = card.top + title_h + row * row_step;
+        let chip = RECT {
             left: x,
             top: y,
             right: x + col_w,
-            bottom: y + card_h,
+            bottom: y + chip_h,
         };
-        paint::round_rect(hdc, card, sc_dpi(7), t.shell_bg, Some(t.border), t.bg);
-        let cw = (measure_in(hdc, fmono, code) + sc_dpi(12)).min(col_w / 2);
+        paint::round_rect(hdc, chip, sc_dpi(9), t.alt_bg, None, t.bg);
+        let cw = (measure_in(hdc, fmono, code) + sc_dpi(8)).min(col_w / 2);
         let mut cr = RECT {
-            left: card.left + sc_dpi(10),
-            top: card.top,
-            right: card.left + sc_dpi(10) + cw,
-            bottom: card.bottom,
+            left: chip.left + sc_dpi(8),
+            top: chip.top,
+            right: chip.left + sc_dpi(8) + cw,
+            bottom: chip.bottom,
         };
         draw_text(hdc, code, &mut cr, t.accent, fmono, flags);
         let mut dr = RECT {
-            left: cr.right + sc_dpi(6),
-            top: card.top,
-            right: card.right - sc_dpi(8),
-            bottom: card.bottom,
+            left: cr.right + sc_dpi(4),
+            top: chip.top,
+            right: chip.right - sc_dpi(8),
+            bottom: chip.bottom,
         };
         draw_text(hdc, desc, &mut dr, t.path_fg, font, flags);
-        hits.push((card, Act::FillSyntax(code)));
+        hits.push((chip, Act::FillSyntax(code)));
     }
 }
 
@@ -2554,16 +2953,17 @@ unsafe fn paint_strip(hwnd: HWND) {
                 u.view_banner.clone(),
                 status,
                 u.toast.is_some(),
+                u.index_ready,
                 u.font_path,
                 u.font_mono,
             )
         })
     });
-    if let Some((foot_wnd, view_banner, status, is_toast, font, fmono)) = state {
+    if let Some((foot_wnd, view_banner, status, is_toast, index_ready, font, fmono)) = state {
         paint::buffered(hdc, rc, |mem, lrc| unsafe {
             SetBkMode(mem, TRANSPARENT);
             if hwnd == foot_wnd {
-                let hits = paint_foot(mem, lrc, &status, is_toast, &t, font, fmono);
+                let hits = paint_foot(mem, lrc, &status, is_toast, index_ready, &t, font, fmono);
                 UI.with(|c| {
                     if let Some(u) = c.borrow_mut().as_mut() {
                         u.foot_hits = hits;
@@ -2582,36 +2982,28 @@ unsafe fn paint_strip(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn paint_foot(
     hdc: HDC,
     rc: RECT,
     status: &str,
     is_toast: bool,
+    index_ready: bool,
     t: &Theme,
     font: HFONT,
     fmono: HFONT,
 ) -> Vec<(RECT, Act)> {
     paint::fill_rect(hdc, rc, t.shell_bg);
-    paint::fill_rect(
-        hdc,
-        RECT {
-            left: rc.left,
-            top: rc.top,
-            right: rc.right,
-            bottom: rc.top + 1,
-        },
-        t.border,
-    );
     let keys = [
         ("定位", "Enter", Act::Activate(false)),
         ("打开", "Ctrl+双击", Act::Activate(true)),
         ("复制", "Ctrl+C", Act::CopyPath),
     ];
     let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-    let pad = sc_dpi(6);
-    let chip_h = sc_dpi(20);
+    let pad = sc_dpi(5);
+    let chip_h = sc_dpi(18);
     let chip_top = rc.top + (rc.bottom - rc.top - chip_h) / 2;
-    let mut right = rc.right - sc_dpi(14);
+    let mut right = rc.right - sc_dpi(OUTER_PAD);
     let mut hits = Vec::new();
     for (label, key, act) in keys.iter().rev() {
         let kw = measure_in(hdc, fmono, key) + pad * 2;
@@ -2621,7 +3013,7 @@ unsafe fn paint_foot(
             right,
             bottom: chip_top + chip_h,
         };
-        paint::round_rect(hdc, chip, sc_dpi(5), t.bg, Some(t.border), t.shell_bg);
+        paint::round_rect(hdc, chip, sc_dpi(5), t.bg, None, t.shell_bg);
         let mut kr = chip;
         draw_text(
             hdc,
@@ -2632,7 +3024,7 @@ unsafe fn paint_foot(
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
         let lw = measure_in(hdc, font, label);
-        let label_left = chip.left - sc_dpi(5) - lw;
+        let label_left = chip.left - sc_dpi(4) - lw;
         let mut lr = RECT {
             left: label_left,
             top: rc.top,
@@ -2649,11 +3041,47 @@ unsafe fn paint_foot(
             },
             act.clone(),
         ));
-        right = label_left - sc_dpi(12);
+        right = label_left - sc_dpi(10);
     }
+
+    // 左侧绿底状态胶囊（实时同步 / 索引中）
+    let (pill_label, pill_bg, pill_fg, dot_color) = if index_ready {
+        ("实时同步", t.ok_bg, t.ok, t.ok_dot)
+    } else {
+        ("索引中", t.track_bg, t.path_fg, t.muted_fg)
+    };
+    let pill_w = measure_in(hdc, font, pill_label) + sc_dpi(20);
+    let pill_h = sc_dpi(18);
+    let pill_top = rc.top + (rc.bottom - rc.top - pill_h) / 2;
+    let pill = RECT {
+        left: rc.left + sc_dpi(OUTER_PAD),
+        top: pill_top,
+        right: rc.left + sc_dpi(OUTER_PAD) + pill_w,
+        bottom: pill_top + pill_h,
+    };
+    let text_left = if pill.right + sc_dpi(8) < right {
+        paint::round_rect(hdc, pill, pill_h / 2, pill_bg, None, t.shell_bg);
+        paint::circle(
+            hdc,
+            (pill.left + sc_dpi(8)) as f32,
+            0.5 * (pill.top + pill.bottom) as f32,
+            sc_dpi(3).max(2) as f32,
+            dot_color,
+            None,
+        );
+        let mut pr = RECT {
+            left: pill.left + sc_dpi(14),
+            ..pill
+        };
+        draw_text(hdc, pill_label, &mut pr, pill_fg, font, flags);
+        pill.right + sc_dpi(8)
+    } else {
+        rc.left + sc_dpi(OUTER_PAD)
+    };
+
     let color = if is_toast { t.accent } else { t.path_fg };
     let mut r = RECT {
-        left: rc.left + sc_dpi(14),
+        left: text_left,
         top: rc.top,
         right,
         bottom: rc.bottom,
@@ -2669,8 +3097,16 @@ unsafe fn paint_banner(
     t: &Theme,
     font: HFONT,
 ) -> Vec<(RECT, Act)> {
+    paint::fill_rect(hdc, rc, t.shell_bg);
+    let pad = sc_dpi(OUTER_PAD);
+    let card = RECT {
+        left: rc.left + pad,
+        top: rc.top,
+        right: rc.right - pad,
+        bottom: rc.bottom,
+    };
     let (text, bg, fg, permille, actions) = match b {
-        Banner::Indexing { text, permille } => (text, t.warn_bg, t.warn, *permille, Vec::new()),
+        Banner::Indexing { text, permille } => (text, t.bg, t.fg, *permille, Vec::new()),
         Banner::Truncated { text } => (text, t.warn_bg, t.warn, None, Vec::new()),
         Banner::DriveFailed { text } => (
             text,
@@ -2690,47 +3126,41 @@ unsafe fn paint_banner(
             ],
         ),
     };
-    paint::fill_rect(hdc, rc, bg);
-    paint::fill_rect(
-        hdc,
-        RECT {
-            left: rc.left,
-            top: rc.bottom - 1,
-            right: rc.right,
-            bottom: rc.bottom,
-        },
-        t.border,
-    );
-    let pad = sc_dpi(14);
-    let gap = sc_dpi(12);
-    let mut right = rc.right - pad;
+    paint::round_rect(hdc, card, sc_dpi(12), bg, None, t.shell_bg);
+
+    let inner = sc_dpi(10);
+    let gap = sc_dpi(6);
+    let mut right = card.right - inner;
     let mut hits = Vec::new();
     for (label, act) in actions.into_iter().rev() {
-        let w = measure_in(hdc, font, label);
+        let bh = sc_dpi(22);
+        let bw = measure_in(hdc, font, label) + sc_dpi(16);
+        let by = card.top + (card.bottom - card.top - bh) / 2;
         let r = RECT {
-            left: right - w,
-            top: rc.top,
+            left: right - bw,
+            top: by,
             right,
-            bottom: rc.bottom,
+            bottom: by + bh,
         };
+        paint::round_rect(hdc, r, bh / 2, t.accent, None, bg);
         let mut lr = r;
         draw_text(
             hdc,
             label,
             &mut lr,
-            t.accent,
+            t.accent_fg,
             font,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
         hits.push((r, act));
-        right -= w + gap;
+        right -= bw + gap;
     }
-    let bar = permille.map(|_| sc_dpi(4));
+    let bar_h = permille.map(|_| sc_dpi(8));
     let mut tr = RECT {
-        left: rc.left + pad,
-        top: rc.top,
+        left: card.left + inner,
+        top: card.top + sc_dpi(2),
         right,
-        bottom: rc.bottom - bar.unwrap_or(0),
+        bottom: card.bottom - bar_h.map_or(sc_dpi(2), |h| h + sc_dpi(4)),
     };
     draw_text(
         hdc,
@@ -2740,20 +3170,14 @@ unsafe fn paint_banner(
         font,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
     );
-    if let (Some(p), Some(h)) = (permille, bar) {
+    if let (Some(p), Some(h)) = (permille, bar_h) {
         let track = RECT {
-            left: rc.left + pad,
-            top: rc.bottom - h - sc_dpi(4),
-            right: rc.right - pad,
-            bottom: rc.bottom - sc_dpi(4),
+            left: card.left + inner,
+            top: card.bottom - h - sc_dpi(4),
+            right: card.right - inner,
+            bottom: card.bottom - sc_dpi(4),
         };
-        paint::round_rect(hdc, track, h, t.border, None, bg);
-        let w = (track.right - track.left) * p as i32 / 1000;
-        let fill = RECT {
-            right: track.left + w,
-            ..track
-        };
-        paint::round_rect(hdc, fill, h, t.accent, None, t.border);
+        paint::wavy_progress(hdc, track, p, 0.0, t.border, t.accent);
     }
     hits
 }
@@ -3020,7 +3444,7 @@ unsafe extern "system" fn results_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
 }
 
-/// 绘制搜索输入区、分类栏和无边框面板的外框。
+/// 绘制顶部纯白搜索输入大卡、分类胶囊轨道与无边框浅灰画布外框。
 unsafe fn paint_frame(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -3037,37 +3461,40 @@ unsafe fn paint_frame(hwnd: HWND) {
 
     paint::buffered(hdc, rc, |mem, lrc| unsafe {
         if !by_sys {
-            paint::round_rect(mem, lrc, sc_dpi(10), t.bg, Some(t.border_strong), t.bg);
+            paint::round_rect(mem, lrc, sc_dpi(12), t.shell_bg, Some(t.border_strong), t.shell_bg);
         } else {
-            paint::fill_rect(mem, lrc, t.bg);
+            paint::fill_rect(mem, lrc, t.shell_bg);
         }
         let edge = if by_sys { 0 } else { 1 };
-        let (input_h, bar_h) = (sc_dpi(INPUT_H), sc_dpi(BAR_H));
-        let bar = RECT {
-            left: edge,
-            top: edge + input_h,
-            right: lrc.right - edge,
-            bottom: edge + input_h + bar_h,
+        let pad = sc_dpi(OUTER_PAD);
+        let input_h = sc_dpi(INPUT_CARD_H);
+        let gap_y = sc_dpi(GAP_Y);
+        let track_h = sc_dpi(TRACK_H);
+
+        // 顶部独立纯白圆角输入卡（无描边，靠三级明度悬浮）
+        let card = RECT {
+            left: edge + pad,
+            top: edge + pad,
+            right: lrc.right - edge - pad,
+            bottom: edge + pad + input_h,
         };
-        paint::fill_rect(mem, bar, t.shell_bg);
-        for y in [edge + input_h, edge + input_h + bar_h - 1] {
-            paint::fill_rect(
-                mem,
-                RECT {
-                    left: edge,
-                    top: y,
-                    right: lrc.right - edge,
-                    bottom: y + 1,
-                },
-                t.border,
-            );
-        }
-        // 搜索图标沿用目录标题的强调色。
+        paint::round_rect(mem, card, sc_dpi(14), t.bg, None, t.shell_bg);
+
+        // 分类分段胶囊轨道槽
+        let track = RECT {
+            left: card.left,
+            top: card.bottom + gap_y,
+            right: card.right,
+            bottom: card.bottom + gap_y + track_h,
+        };
+        paint::round_rect(mem, track, track_h / 2, t.track_bg, None, t.shell_bg);
+
+        // 搜索放大镜图标（高对比纯黑）
         let mut ir = RECT {
-            left: edge + sc_dpi(16),
-            top: edge,
-            right: edge + sc_dpi(42),
-            bottom: edge + input_h,
+            left: card.left + sc_dpi(12),
+            top: card.top,
+            right: card.left + sc_dpi(32),
+            bottom: card.bottom,
         };
         draw_text(
             mem,
@@ -3130,7 +3557,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // 按住顶部搜索栏空白区可自由拖动命令面板
         WM_LBUTTONDOWN => {
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-            if y < sc_dpi(INPUT_H + BAR_H) {
+            if y < sc_dpi(TOP_CHROME_H) {
                 let _ = ReleaseCapture();
                 let _ = SendMessageW(
                     hwnd,
@@ -3369,5 +3796,28 @@ mod tests {
             (0, true)
         );
         assert!(wanted.is_empty());
+    }
+
+    #[test]
+    fn directory_group_first_item_anchors_to_header_line() {
+        let file = |path: &str| SearchResult {
+            path: path.to_owned(),
+            name: leaf_of(path).to_owned(),
+            is_dir: false,
+            match_ranges: Vec::new(),
+        };
+        let (_, rows) = DirectoryRows::group(vec![
+            file(r"E:\甲\a.pdf"),
+            file(r"E:\甲\b.pdf"),
+            file(r"D:\乙\c.pdf"),
+        ]);
+        // 第 0 个文件（甲组首项）必须连同其上方第 0 行目录标题一起露头
+        assert_eq!(rows.visible_anchor_lines(0), (0, 1));
+        // 同组第 2 个文件不需要强拉目录头
+        assert_eq!(rows.visible_anchor_lines(1), (2, 2));
+        // 乙组首项同样连同其上方第 3 行目录标题一起露头
+        assert_eq!(rows.visible_anchor_lines(2), (3, 4));
+        assert_eq!(rows.group_item_count(0), 2);
+        assert_eq!(rows.group_item_count(3), 1);
     }
 }

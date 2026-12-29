@@ -1,5 +1,5 @@
 //! 快选浮窗的条目，顺序是已打开、收藏、最近打开。
-//! 已打开的文件夹异步读取，同组内已有条目的相对顺序不变。
+//! 已打开的文件夹异步读取，按最新窗口 Z 序与激活标签优先级实时更新。
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntrySource {
@@ -52,21 +52,12 @@ pub fn initial_entries(
     out
 }
 
-/// 用最新读到的已打开文件夹更新条目：去掉已关闭的，新的排在已打开组的最后。
+/// 用最新读到的已打开文件夹（已按窗口 Z 序与激活标签优先级排好）更新条目。
 /// 同一路径优先归已打开组；已关闭的路径按完整的收藏和最近列表恢复归属。
 pub fn merge_open(
     entries: &[PopupEntry], open: &[String], favorites: &[String], recent: &[String],
 ) -> Vec<PopupEntry> {
-    let is_open = |path: &str| open.iter().any(|p| same_path(p, path));
-    let mut stable_open: Vec<String> = entries.iter()
-        .filter(|e| e.source == EntrySource::Open && is_open(&e.path))
-        .map(|e| e.path.clone()).collect();
-    for p in open {
-        if !stable_open.iter().any(|old| same_path(old, p)) {
-            stable_open.push(p.clone());
-        }
-    }
-    let mut out = initial_entries(favorites, recent, &stable_open, false);
+    let mut out = initial_entries(favorites, recent, open, false);
     let dead: Vec<String> = entries.iter().filter(|e| e.dead).map(|e| e.path.clone()).collect();
     mark_dead(&mut out, &dead);
     out
@@ -161,11 +152,26 @@ mod tests {
     fn merge_keeps_groups_and_order() {
         let e = initial_entries(&s(&["C:\\fav"]), &s(&["C:\\rec", "C:\\r2"]), &s(&["C:\\o1", "C:\\o2"]), true);
         let m = merge_open(&e, &s(&["C:\\o3", "C:\\o2", "C:\\REC"]), &s(&["C:\\fav"]), &s(&["C:\\rec", "C:\\r2"]));
-        // o1 已关闭；o2 排在前面；新读到的 o3 和 rec 排在已打开组后面；r2 仍在最近组
-        assert_eq!(paths(&m), ["C:\\o2", "C:\\o3", "C:\\REC", "C:\\fav", "C:\\r2"]);
+        // o1 已关闭；已打开组按最新实时 Z 序与激活标签顺序排列；r2 仍在最近组
+        assert_eq!(paths(&m), ["C:\\o3", "C:\\o2", "C:\\REC", "C:\\fav", "C:\\r2"]);
         assert_eq!(m[2].source, EntrySource::Open);
         assert_eq!(m[3].source, EntrySource::Favorite);
         assert_eq!(m[4].source, EntrySource::Recent);
+    }
+
+    #[test]
+    fn merge_promotes_newly_activated_tab_to_first_row() {
+        let tabs = s(&["E:\\t1", "E:\\t2", "E:\\t3", "E:\\t4", "E:\\t5"]);
+        let mut e = initial_entries(&s(&["C:\\fav"]), &[], &tabs, false);
+        mark_dead(&mut e, &s(&["E:\\t3"]));
+        let switched = s(&["E:\\t5", "E:\\t1", "E:\\t2", "E:\\t3", "E:\\t4"]);
+        let m = merge_open(&e, &switched, &s(&["C:\\fav"]), &[]);
+        assert_eq!(
+            paths(&m),
+            ["E:\\t5", "E:\\t1", "E:\\t2", "E:\\t3", "E:\\t4", "C:\\fav"]
+        );
+        assert!(!m[0].dead);
+        assert!(m[3].dead);
     }
 
     #[test]

@@ -1,5 +1,7 @@
-//! 目录分组界面的暖纸色板、GDI 画刷缓存与 DWM 窗口外观。
+//! FlClash 风格（prism_ui）浅色单色高对比色板、GDI 画刷缓存与 DWM 窗口外观。
 //!
+//! 层次纯粹通过三级灰白明度建立（画布 #EFEFF2 → 悬浮白卡 #FFFFFF → 内嵌槽 #F4F4F6），
+//! 激活胶囊、开启态开关与主动作统一采用高对比纯黑 #111111。
 //! 所有颜色均采用 Windows COLORREF 格式（0x00BBGGRR）。
 
 use std::cell::RefCell;
@@ -17,67 +19,85 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-/// 搜索、位置快选和设置窗口共用的语义色板。
+/// 搜索、位置快选和设置窗口共用的 FlClash 单色高对比语义色板。
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
-    /// 主内容与输入区底色。
+    /// 二级悬浮纯白卡片面 (#FFFFFF)。
     pub bg: u32,
-    /// 窗口外壳、页脚与导航底色。
+    /// 一级窗口浅灰画布底色 (#EFEFF2)。
     pub shell_bg: u32,
-    /// 次级表面与分组标题底色。
+    /// 分段胶囊轨道底 / 侧边栏徽章底 (#E5E5EB)。
+    pub track_bg: u32,
+    /// 三级卡片内嵌圆角块 / 胶囊槽 (#F4F4F6)。
     pub alt_bg: u32,
-    /// 主文字。
+    /// 主文字 (#18181B)。
     pub fg: u32,
-    /// 路径与元数据文字。
+    /// 次级路径与说明文字 (#71717A)。
     pub path_fg: u32,
-    /// 目录标题与主要动作的强调色。
+    /// 弱辅助计数、省略号与禁用文字 (#A1A1AA)。
+    pub muted_fg: u32,
+    /// 高对比纯黑激活胶囊、开启态开关与主动作 (#111111)。
     pub accent: u32,
-    /// 主色悬停态。
+    /// 主色悬停态 (#27272A)。
     pub accent_hover: u32,
-    /// 主色上的纯白文字 (#FFFFFF)
+    /// 纯黑胶囊上的纯白文字 (#FFFFFF)。
     pub accent_fg: u32,
-    /// 选中行底色。
+    /// 纯黑胶囊上的次级文字/数字 (#D4D4D8)。
+    pub accent_muted: u32,
+    /// 列表选中行高对比灰底 (#ECECF2)。
     pub sel_bg: u32,
-    /// 鼠标悬停行底色。
+    /// 鼠标悬停内嵌块底色 (#EAEAEF)。
     pub hover_bg: u32,
-    /// 细分隔线与卡片描边。
+    /// 关闭态开关轨道柔和灰 (#D4D4DC)。
+    pub switch_off: u32,
+    /// 极弱分隔或轨道辅色 (#E4E4EA)。
     pub border: u32,
-    /// 输入框、浮窗与按钮边框。
+    /// DWM 窗口外边缘细线 (#D4D4DC)。
     pub border_strong: u32,
-    /// 警告文字与浅底
+    /// 警告文字与浅底。
     pub warn: u32,
     pub warn_bg: u32,
-    /// 错误文字与浅底
+    /// 错误文字与浅底。
     pub err: u32,
     pub err_bg: u32,
-    /// 搜索命中高亮底色。
+    /// 搜索命中柠檬黄圆角高亮底色 (#FEF08A)。
     pub mark: u32,
-    /// 滚动条滑块。
+    /// 细胶囊滚动条滑块 (#C8C8D2)。
     pub thumb: u32,
-    /// 正常或就绪状态。
+    /// 正常或就绪状态深绿文字 (#15803D)。
     pub ok: u32,
+    /// 正常或就绪状态浅绿胶囊底 (#DCFCE7)。
+    pub ok_bg: u32,
+    /// 状态绿圆点 (#16A34A)。
+    pub ok_dot: u32,
 }
 
 const LIGHT: Theme = Theme {
-    bg: rgb(0xFF, 0xFD, 0xF7),
-    shell_bg: rgb(0xF7, 0xF1, 0xE6),
-    alt_bg: rgb(0xF1, 0xE8, 0xD9),
-    fg: rgb(0x35, 0x2B, 0x24),
-    path_fg: rgb(0x6B, 0x5A, 0x49),
-    accent: rgb(0x89, 0x59, 0x2C),
-    accent_hover: rgb(0x71, 0x46, 0x24),
+    bg: rgb(0xFF, 0xFF, 0xFF),
+    shell_bg: rgb(0xEF, 0xEF, 0xF2),
+    track_bg: rgb(0xE5, 0xE5, 0xEB),
+    alt_bg: rgb(0xF4, 0xF4, 0xF6),
+    fg: rgb(0x18, 0x18, 0x1B),
+    path_fg: rgb(0x71, 0x71, 0x7A),
+    muted_fg: rgb(0xA1, 0xA1, 0xAA),
+    accent: rgb(0x11, 0x11, 0x11),
+    accent_hover: rgb(0x27, 0x27, 0x2A),
     accent_fg: rgb(0xFF, 0xFF, 0xFF),
-    sel_bg: rgb(0xF3, 0xE6, 0xD0),
-    hover_bg: rgb(0xF8, 0xF2, 0xE8),
-    border: rgb(0xDF, 0xD2, 0xBF),
-    border_strong: rgb(0xC7, 0xB6, 0x9F),
+    accent_muted: rgb(0xD4, 0xD4, 0xD8),
+    sel_bg: rgb(0xEC, 0xEC, 0xF2),
+    hover_bg: rgb(0xEA, 0xEA, 0xEF),
+    switch_off: rgb(0xD4, 0xD4, 0xDC),
+    border: rgb(0xE4, 0xE4, 0xEA),
+    border_strong: rgb(0xD4, 0xD4, 0xDC),
     warn: rgb(0x92, 0x40, 0x0E),
     warn_bg: rgb(0xFE, 0xF3, 0xC7),
-    err: rgb(0xDC, 0x26, 0x26),
-    err_bg: rgb(0xFE, 0xF2, 0xF2),
-    mark: rgb(0xF7, 0xDC, 0x9D),
-    thumb: rgb(0xB1, 0x9F, 0x88),
-    ok: rgb(0x29, 0x68, 0x4D),
+    err: rgb(0x99, 0x1B, 0x1B),
+    err_bg: rgb(0xFE, 0xE2, 0xE2),
+    mark: rgb(0xFE, 0xF0, 0x8A),
+    thumb: rgb(0xC8, 0xC8, 0xD2),
+    ok: rgb(0x15, 0x80, 0x3D),
+    ok_bg: rgb(0xDC, 0xFC, 0xE7),
+    ok_dot: rgb(0x16, 0xA3, 0x4A),
 };
 
 const MAX_CACHED_BRUSHES: usize = 64;

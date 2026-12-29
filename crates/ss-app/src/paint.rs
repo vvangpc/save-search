@@ -389,13 +389,111 @@ pub unsafe fn circle(hdc: HDC, cx: f32, cy: f32, radius: f32, fill: u32, border:
     }
 }
 
-/// 画现代胶囊滑动开关（Toggle Switch）：带平滑圆角轨道、柔和微投影与抗锯齿圆球滑块。
+/// 画 FlClash 标志性多瓣平滑花瓣形（Scalloped Flower），用于仪表盘核心重建动作按钮。
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn scalloped_flower(
+    hdc: HDC,
+    cx: f32,
+    cy: f32,
+    outer_r: f32,
+    inner_r: f32,
+    lobes: u32,
+    phase: f32,
+    fill: u32,
+) {
+    if outer_r <= 0.0 || lobes == 0 {
+        return;
+    }
+    let Some(c) = active_dib(hdc) else {
+        return;
+    };
+    let fill_px = colorref_to_bgra(fill);
+    let mid_r = 0.5 * (outer_r + inner_r);
+    let amp_r = 0.5 * (outer_r - inner_r);
+    let lobes_f = lobes as f32;
+    let x0 = ((cx - outer_r - 1.5).floor() as i32).max(c.clip.left);
+    let y0 = ((cy - outer_r - 1.5).floor() as i32).max(c.clip.top);
+    let x1 = ((cx + outer_r + 1.5).ceil() as i32).min(c.clip.right - 1);
+    let y1 = ((cy + outer_r + 1.5).ceil() as i32).min(c.clip.bottom - 1);
+    for y in y0..=y1 {
+        let dy = y as f32 + 0.5 - cy;
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let d = dx.hypot(dy);
+            if d > outer_r + 1.0 {
+                continue;
+            }
+            let r = if d < inner_r - 1.0 {
+                outer_r
+            } else {
+                let theta = dy.atan2(dx);
+                mid_r + amp_r * (lobes_f * theta + phase).cos()
+            };
+            let cov = (r - d + 0.5).clamp(0.0, 1.0);
+            if cov > 0.001 {
+                dib_blend_pixel(c, x, y, fill_px, cov);
+            }
+        }
+    }
+}
+
+/// 画 FlClash 标志性正弦波浪进度条：底槽为全胶囊灰槽，进度区为抗锯齿平滑正弦波纹。
+pub unsafe fn wavy_progress(
+    hdc: HDC,
+    track: RECT,
+    permille: u16,
+    phase_px: f32,
+    track_fill: u32,
+    wave_color: u32,
+) {
+    let w = track.right - track.left;
+    let h = track.bottom - track.top;
+    if w <= 2 || h <= 2 {
+        return;
+    }
+    round_rect(hdc, track, h / 2, track_fill, None, track_fill);
+    let Some(c) = active_dib(hdc) else {
+        return;
+    };
+    let fill_w = (w as i64 * i64::from(permille.clamp(30, 1000)) / 1000) as i32;
+    let fill_right = (track.left + fill_w).min(track.right);
+    let x0 = track.left.max(c.clip.left);
+    let x1 = fill_right.min(c.clip.right);
+    let y0 = track.top.max(c.clip.top);
+    let y1 = track.bottom.min(c.clip.bottom);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let wave_px = colorref_to_bgra(wave_color);
+    let cy = 0.5 * (track.top + track.bottom) as f32;
+    let hf = h as f32;
+    let amp = (hf * 0.24).max(1.2);
+    let lambda = (hf * 2.4).max(14.0);
+    let k = std::f32::consts::TAU / lambda;
+    let half_th = (hf * 0.14).max(1.0);
+    for x in x0..x1 {
+        let xf = x as f32 + 0.5;
+        let arg = (xf + phase_px) * k;
+        let wy = cy + amp * arg.sin();
+        let slope = amp * k * arg.cos();
+        let norm = (1.0 + slope * slope).sqrt();
+        for y in y0..y1 {
+            let dist = (y as f32 + 0.5 - wy).abs() / norm;
+            let cov = (half_th - dist + 0.5).clamp(0.0, 1.0);
+            if cov > 0.001 {
+                dib_blend_pixel(c, x, y, wave_px, cov);
+            }
+        }
+    }
+}
+
+/// 画现代无描边胶囊滑动开关（FlClash 单色高对比）：开启态纯黑、关闭态柔和浅灰。
 pub unsafe fn toggle_switch(hdc: HDC, r: RECT, on: bool, hover: bool, enabled: bool) {
     let t = theme::current();
     let h = (r.bottom - r.top).max(4);
     let rad = h / 2;
     let track_fill = if !enabled {
-        t.alt_bg
+        t.border
     } else if on {
         if hover {
             t.accent_hover
@@ -403,12 +501,11 @@ pub unsafe fn toggle_switch(hdc: HDC, r: RECT, on: bool, hover: bool, enabled: b
             t.accent
         }
     } else if hover {
-        t.border_strong
+        theme::rgb(0xC4, 0xC4, 0xCE)
     } else {
-        t.border
+        t.switch_off
     };
-    let track_border = (!on && enabled).then_some(if hover { t.path_fg } else { t.border_strong });
-    round_rect(hdc, r, rad, track_fill, track_border, t.bg);
+    round_rect(hdc, r, rad, track_fill, None, t.bg);
 
     let pad = (h as f32 * 0.16).max(2.0);
     let knob_r = (h as f32 * 0.5 - pad).max(2.0);
@@ -491,9 +588,9 @@ pub unsafe fn ui_font(px: i32, weight: i32) -> HFONT {
     text_font(px, weight, w!("Microsoft YaHei UI"))
 }
 
-/// 目录簿和设置分组标题使用宋体，与正文区分。
+/// 现代无衬线标题字体：统一使用 Microsoft YaHei UI，与 FlClash 现代几何风格一致。
 pub unsafe fn heading_font(px: i32, weight: i32) -> HFONT {
-    text_font(px, weight, w!("SimSun"))
+    text_font(px, weight, w!("Microsoft YaHei UI"))
 }
 
 /// 等宽字体（用于快捷键胶囊、代码语法提示与数值对齐）。
@@ -580,6 +677,48 @@ mod tests {
                     assert_eq!(rgb, if inside { 0xff0000 } else { 0xffffff }, "{x},{y}");
                 }
             }
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            release();
+        }
+    }
+
+    #[test]
+    fn scalloped_flower_and_wavy_progress_render_within_clip() {
+        unsafe {
+            let screen = GetDC(None);
+            let (dc, bmp, bits) = create_dib(screen, 80, 64).unwrap();
+            ReleaseDC(None, screen);
+            let full = RECT { left: 0, top: 0, right: 80, bottom: 64 };
+            let clip = RECT { left: 8, top: 8, right: 72, bottom: 56 };
+            buffered(dc, full, |mem, rc| {
+                fill_rect(mem, rc, 0xFFFFFF);
+                clipped(mem, clip, || {
+                    scalloped_flower(mem, 24.0, 24.0, 22.0, 18.0, 12, 0.25, theme::rgb(0x11, 0x11, 0x11));
+                    wavy_progress(
+                        mem,
+                        RECT { left: 10, top: 44, right: 70, bottom: 54 },
+                        650,
+                        3.0,
+                        theme::rgb(0xE4, 0xE4, 0xEA),
+                        theme::rgb(0x11, 0x11, 0x11),
+                    );
+                });
+            });
+            let _ = GdiFlush();
+            let mut inside_painted = 0usize;
+            for y in 0..64 {
+                for x in 0..80 {
+                    let rgb = *bits.add(y * 80 + x) & 0xFFFFFF;
+                    let inside = (8..72).contains(&x) && (8..56).contains(&y);
+                    if !inside {
+                        assert_eq!(rgb, 0xFFFFFF, "leaked outside clip at {x},{y}");
+                    } else if rgb != 0xFFFFFF {
+                        inside_painted += 1;
+                    }
+                }
+            }
+            assert!(inside_painted > 200);
             let _ = DeleteDC(dc);
             let _ = DeleteObject(HGDIOBJ(bmp.0));
             release();

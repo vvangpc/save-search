@@ -64,6 +64,11 @@ static SEARCH_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_SYNC: AtomicU64 = AtomicU64::new(0);
 static CACHE_PUBLISH: Mutex<()> = Mutex::new(());
 static REBUILDING: AtomicBool = AtomicBool::new(false);
+
+/// 当前是否正在后台重建索引（供仪表盘展示动画与状态胶囊）。
+pub(crate) fn is_rebuilding() -> bool {
+    REBUILDING.load(Ordering::Relaxed)
+}
 /// 当前注册成功的全局热键。
 static CURRENT_HOTKEY: Mutex<Option<ss_ui_model::Hotkey>> = Mutex::new(None);
 const HOTKEY_ID: i32 = 1;

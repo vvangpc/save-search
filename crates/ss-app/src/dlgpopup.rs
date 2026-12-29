@@ -97,13 +97,13 @@ fn ensure_nav_worker() {
     });
 }
 
-/// 逻辑尺寸（96 DPI）。
-const ITEM_H: i32 = 42;
-const GROUP_H: i32 = 22;
+/// 逻辑尺寸（96 DPI，紧凑型 FlClash 单色分组白卡）。
+const ITEM_H: i32 = 39;
+const GROUP_H: i32 = 24;
 const INSET: i32 = 8;
-const HEAD_H: i32 = 26;
-const NOTICE_H: i32 = 30;
-const MAX_WIDTH: i32 = 580;
+const HEAD_H: i32 = 24;
+const NOTICE_H: i32 = 26;
+const MAX_WIDTH: i32 = 520;
 const MAX_VISIBLE_ROWS: i32 = 6;
 const IDM_FAV: u32 = 1;
 
@@ -168,10 +168,10 @@ fn make_fonts(dpi: i32) -> (HFONT, HFONT, HFONT, HFONT) {
     let s = |v: i32| v * dpi / 96;
     unsafe {
         (
-            paint::ui_font(s(14), 600),
-            paint::ui_font(s(12), 400),
+            paint::ui_font(s(13), 600),
+            paint::ui_font(s(11), 400),
             paint::ui_font(s(11), 600),
-            paint::heading_font(s(16), 600),
+            paint::heading_font(s(13), 700),
         )
     }
 }
@@ -621,6 +621,7 @@ fn on_nav_done(outcome: NavOutcome) {
         Ok(()) => {
             set_notice(None);
             ss_config::record_recent(&outcome.path);
+            crate::searchwin::refresh_home_if_empty();
         }
         Err(e) => {
             if matches!(e, NavError::DirectoryNotFound) {
@@ -715,12 +716,25 @@ fn reposition(dialog: HWND, hwnd: HWND) {
             x = x.clamp(wr.left, (wr.right - w).max(wr.left));
         }
 
+        let dpi_before = POPUP.with(|c| c.borrow().as_ref().map_or(96, |p| p.dpi));
         let _ = MoveWindow(hwnd, x, y, w, h, true);
+        // 跨不同缩放比例显示器移动时，MoveWindow 会同步触发 WM_DPICHANGED 并由内层 relayout
+        // 用新 DPI 重设窗口尺寸与圆角区域；此时外层必须立即返回，避免用旧 w/h 裁切窗口（修复 BUG 4）。
+        let dpi_after = POPUP.with(|c| c.borrow().as_ref().map_or(96, |p| p.dpi));
+        if dpi_after != dpi_before {
+            return;
+        }
         clamp_scroll(hwnd);
         update_tooltip_rects();
         if !by_system {
-            let d = sc(14);
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+            let mut client = RECT::default();
+            let (rw, rh) = if GetClientRect(hwnd, &mut client).is_ok() {
+                (client.right - client.left, client.bottom - client.top)
+            } else {
+                (w, h)
+            };
+            let d = sc(16);
+            let rgn = CreateRoundRectRgn(0, 0, rw + 1, rh + 1, d, d);
             SetWindowRgn(hwnd, Some(rgn), true);
         }
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -872,6 +886,7 @@ unsafe fn show_context_menu(popup_hwnd: HWND, x: i32, y: i32) {
     let _ = DestroyMenu(menu);
     if cmd.0 == IDM_FAV as i32 {
         ss_config::toggle_favorite(&path);
+        crate::searchwin::refresh_home_if_empty();
         if let Some(dialog) = current_dialog() {
             show_for(dialog);
         }
@@ -925,107 +940,295 @@ unsafe fn paint_popup(hwnd: HWND) {
         let state = cell.borrow();
         let Some(p) = state.as_ref() else { return };
         paint::buffered(hdc, rc, |mem, lrc| unsafe {
-            paint::fill_rect(mem, lrc, t.bg);
+            paint::fill_rect(mem, lrc, t.shell_bg);
             SetBkMode(mem, TRANSPARENT);
             if !p.rounded_by_system {
-                paint::round_rect(mem, lrc, sc(6), t.bg, Some(t.border_strong), t.bg);
+                paint::round_rect(mem, lrc, sc(12), t.shell_bg, Some(t.border_strong), t.shell_bg);
             }
             let inset = sc(INSET);
+            let title_str = "目录簿";
+            let title_w = measure_in(mem, p.font_title, title_str);
             let mut heading = RECT {
-                left: inset + sc(4), top: inset,
-                right: lrc.right - inset - sc(4), bottom: inset + sc(HEAD_H),
+                left: inset + sc(3),
+                top: inset,
+                right: inset + sc(3) + title_w + sc(4),
+                bottom: inset + sc(HEAD_H),
             };
-            draw_text(mem, "目录簿", &mut heading, t.fg, p.font_title, text_flags);
+            draw_text(mem, title_str, &mut heading, t.fg, p.font_title, text_flags);
+
+            // 数量纯白小胶囊
             let count = p.entries.iter().filter(|e| e.source != EntrySource::Loading).count();
-            draw_text(mem, &format!("{count} 个位置"), &mut heading, t.path_fg, p.font_path,
-                windows::Win32::Graphics::Gdi::DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            let cnt_str = format!("{count} 个位置");
+            let cnt_w = measure_in(mem, p.font_path, &cnt_str) + sc(12);
+            let pill_h = sc(18);
+            let pill_y = inset + (sc(HEAD_H) - pill_h) / 2;
+            let pill_rc = RECT {
+                left: heading.right + sc(4),
+                top: pill_y,
+                right: heading.right + sc(4) + cnt_w,
+                bottom: pill_y + pill_h,
+            };
+            paint::round_rect(mem, pill_rc, pill_h / 2, t.bg, None, t.shell_bg);
+            let mut pr = pill_rc;
+            draw_text(
+                mem,
+                &cnt_str,
+                &mut pr,
+                t.path_fg,
+                p.font_path,
+                windows::Win32::Graphics::Gdi::DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+
+            // 右侧模式提示
+            let mode_str = if p.colors.enabled { "自定义三色" } else { "单色分层" };
+            let mut mode_rc = RECT {
+                left: pill_rc.right + sc(8),
+                top: inset,
+                right: lrc.right - inset - sc(3),
+                bottom: inset + sc(HEAD_H),
+            };
+            if mode_rc.right > mode_rc.left + sc(30) {
+                draw_text(
+                    mem,
+                    mode_str,
+                    &mut mode_rc,
+                    t.path_fg,
+                    p.font_path,
+                    windows::Win32::Graphics::Gdi::DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
+
             if let Some(text) = &p.notice {
                 let band = RECT {
-                    left: inset, top: inset + sc(HEAD_H),
-                    right: lrc.right - inset, bottom: inset + sc(HEAD_H + NOTICE_H),
+                    left: inset,
+                    top: inset + sc(HEAD_H),
+                    right: lrc.right - inset,
+                    bottom: inset + sc(HEAD_H + NOTICE_H),
                 };
-                paint::round_rect(mem, band, sc(4), t.err_bg, Some(t.err), t.bg);
-                let mut msg = RECT { left: band.left + sc(8), right: band.right - sc(8), ..band };
+                paint::round_rect(mem, band, sc(9), t.err_bg, None, t.shell_bg);
+                let mut msg = RECT { left: band.left + sc(10), right: band.right - sc(10), ..band };
                 draw_text(mem, text, &mut msg, t.err, p.font_path, text_flags | DT_END_ELLIPSIS);
             }
 
-            let thumb = scroll_thumb(g.total(), g.view_h, p.scroll_y, sc(26));
-            let right = area.right - if thumb.is_some() { sc(12) } else { 0 };
+            let thumb = scroll_thumb(g.total(), g.view_h, p.scroll_y, sc(24));
+            let right = area.right - if thumb.is_some() { sc(10) } else { 0 };
             let origin = area.top - p.scroll_y as i32;
             paint::clipped(mem, area, || {
-                for (index, label) in g.heads.iter().zip(["已打开", "收藏", "最近打开"]) {
-                    if *index < 0 { continue; }
-                    let bottom = origin + g.row_top(*index);
-                    let top = bottom - g.header_h;
-                    if bottom <= area.top || top >= area.bottom { continue; }
-                    paint::fill_rect(mem, RECT {left: area.left, top, right, bottom: top + sc(1).max(1)}, t.border);
-                    let mut hr = RECT { left: area.left + sc(4), top: top + sc(2), right, bottom };
-                    draw_text(mem, label, &mut hr, t.path_fg, p.font_group, text_flags);
+                // 收集非空分组范围，先为每组绘制独立无描边纯白圆角卡片
+                let labels = ["已打开", "收藏", "最近打开"];
+                let active_groups: Vec<(usize, i32)> = g
+                    .heads
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(gi, &head)| (head >= 0).then_some((gi, head)))
+                    .collect();
+                for (pos, &(gi, start_row)) in active_groups.iter().enumerate() {
+                    let end_row = active_groups
+                        .get(pos + 1)
+                        .map_or(g.count - 1, |&(_, next_head)| next_head - 1);
+                    if end_row < start_row {
+                        continue;
+                    }
+                    let top_gap = sc(if pos == 0 { 1 } else { 5 });
+                    let card_top = origin + g.row_top(start_row) - g.header_h + top_gap;
+                    let card_bottom = origin + g.row_top(end_row) + g.item_h;
+                    if card_bottom <= area.top || card_top >= area.bottom {
+                        continue;
+                    }
+                    let card_rc = RECT {
+                        left: area.left,
+                        top: card_top,
+                        right,
+                        bottom: card_bottom,
+                    };
+                    paint::round_rect(mem, card_rc, sc(12), t.bg, None, t.shell_bg);
+
+                    let head_bottom = origin + g.row_top(start_row);
+                    let mut hr = RECT {
+                        left: area.left + sc(10),
+                        top: card_top + sc(2),
+                        right: right - sc(10),
+                        bottom: head_bottom,
+                    };
+                    draw_text(mem, labels[gi], &mut hr, t.path_fg, p.font_group, text_flags);
+                    let grp_cnt = (end_row - start_row + 1) as usize;
+                    let cnt_txt = grp_cnt.to_string();
+                    draw_text(
+                        mem,
+                        &cnt_txt,
+                        &mut hr,
+                        t.muted_fg,
+                        p.font_path,
+                        windows::Win32::Graphics::Gdi::DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
                 }
+
                 let Some((first, last)) = g.visible(p.scroll_y) else { return };
                 for i in first..=last {
                     let entry = &p.entries[i as usize];
                     let top = origin + g.row_top(i);
-                    let row = RECT { left: area.left, top, right, bottom: top + g.item_h - sc(1) };
+                    let row = RECT {
+                        left: area.left + sc(5),
+                        top: top + sc(1),
+                        right: right - sc(5),
+                        bottom: top + g.item_h - sc(3),
+                    };
                     let pad = sc(8);
                     let mut text_row = RECT { left: row.left + pad, right: row.right - pad, ..row };
                     if entry.source == EntrySource::Loading {
-                        draw_text(mem, "正在读取已打开的文件夹…", &mut text_row, t.path_fg,
-                            p.font_path, text_flags | DT_END_ELLIPSIS);
+                        draw_text(
+                            mem,
+                            "正在读取已打开的文件夹…",
+                            &mut text_row,
+                            t.path_fg,
+                            p.font_path,
+                            text_flags | DT_END_ELLIPSIS,
+                        );
                         continue;
                     }
-                    let base = if entry.dead {
-                        t.alt_bg
+                    let active = p.active == i && !entry.dead;
+                    let hovered = p.hover == i && !entry.dead;
+                    let (bg, custom_bg) = if entry.dead {
+                        (t.alt_bg, false)
+                    } else if active {
+                        (t.accent, false)
                     } else if p.colors.enabled {
-                        match entry.source {
+                        let base = match entry.source {
                             EntrySource::Open => p.colors.open,
                             EntrySource::Favorite => p.colors.favorite,
                             EntrySource::Recent => p.colors.recent,
                             EntrySource::Loading => t.bg,
-                        }
-                    } else { t.bg };
-                    let active = p.active == i && !entry.dead;
-                    let bg = if active { tinted(base, t.accent) }
-                        else if p.hover == i && !entry.dead { tinted(base, t.sel_bg) }
-                        else { base };
-                    if bg != t.bg || active {
-                        paint::round_rect(mem, row, sc(3), bg, active.then_some(t.accent), t.bg);
+                        };
+                        (if hovered { tinted(base, t.sel_bg) } else { base }, true)
+                    } else if hovered {
+                        (t.alt_bg, false)
+                    } else {
+                        (t.bg, false)
+                    };
+                    if bg != t.bg {
+                        paint::round_rect(mem, row, sc(8), bg, None, t.bg);
                     }
-                    let mut name_rc = RECT { top: top + sc(2), bottom: top + sc(22), ..text_row };
+
+                    let mid = row.top + (row.bottom - row.top) / 2;
+                    let mut name_rc = RECT {
+                        top: row.top + sc(2),
+                        bottom: mid + sc(1),
+                        ..text_row
+                    };
+                    let name_fg = if entry.dead {
+                        t.muted_fg
+                    } else if active {
+                        t.accent_fg
+                    } else if custom_bg {
+                        readable_on(bg, t.fg)
+                    } else {
+                        t.fg
+                    };
+                    let path_fg = if entry.dead {
+                        t.muted_fg
+                    } else if active {
+                        t.accent_muted
+                    } else if custom_bg {
+                        readable_on(bg, t.path_fg)
+                    } else {
+                        t.path_fg
+                    };
+                    let hint_fg = if active {
+                        t.accent_muted
+                    } else if custom_bg {
+                        readable_on(bg, t.fg)
+                    } else {
+                        theme::rgb(0x52, 0x52, 0x5B)
+                    };
+
                     if entry.dead {
                         let label = "已失效";
-                        let width = measure_in(mem, p.font_group, label);
-                        let mut msg = RECT {left: name_rc.right - width, ..name_rc};
-                        draw_text(mem, label, &mut msg, readable_on(bg, t.path_fg), p.font_group, text_flags);
-                        name_rc.right = msg.left - sc(5);
+                        let bw = measure_in(mem, p.font_group, label) + sc(10);
+                        let bh = sc(16);
+                        let by = name_rc.top + (name_rc.bottom - name_rc.top - bh) / 2;
+                        let badge = RECT {
+                            left: name_rc.right - bw,
+                            top: by,
+                            right: name_rc.right,
+                            bottom: by + bh,
+                        };
+                        paint::round_rect(mem, badge, bh / 2, t.border, None, bg);
+                        let mut br = badge;
+                        draw_text(
+                            mem,
+                            label,
+                            &mut br,
+                            t.path_fg,
+                            p.font_group,
+                            windows::Win32::Graphics::Gdi::DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                        );
+                        name_rc.right = badge.left - sc(6);
+                    } else if active {
+                        let label = "已跳转";
+                        let bw = measure_in(mem, p.font_group, label) + sc(10);
+                        let bh = sc(16);
+                        let by = name_rc.top + (name_rc.bottom - name_rc.top - bh) / 2;
+                        let badge = RECT {
+                            left: name_rc.right - bw,
+                            top: by,
+                            right: name_rc.right,
+                            bottom: by + bh,
+                        };
+                        paint::round_rect(mem, badge, bh / 2, t.accent_hover, None, bg);
+                        let mut br = badge;
+                        draw_text(
+                            mem,
+                            label,
+                            &mut br,
+                            t.accent_fg,
+                            p.font_group,
+                            windows::Win32::Graphics::Gdi::DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                        );
+                        name_rc.right = badge.left - sc(6);
                     }
+
                     let hint = &p.parent_hints[i as usize];
                     if !hint.is_empty() {
                         let hint_room = (name_rc.right - name_rc.left) / 2;
                         let mut prefix = RECT {
-                            right: name_rc.left + measure_in(mem, p.font_name, hint).min(hint_room), ..name_rc
+                            right: name_rc.left + measure_in(mem, p.font_name, hint).min(hint_room),
+                            ..name_rc
                         };
-                        draw_text(mem, hint, &mut prefix, readable_on(bg, t.accent),
-                            p.font_name, text_flags | DT_END_ELLIPSIS);
-                        name_rc.left = prefix.right + sc(5);
-                        let mut slash = RECT { right: name_rc.left + sc(8), ..name_rc };
-                        draw_text(mem, "/", &mut slash, readable_on(bg, t.path_fg), p.font_path, text_flags);
-                        name_rc.left = slash.right + sc(4);
+                        draw_text(mem, hint, &mut prefix, hint_fg, p.font_name, text_flags | DT_END_ELLIPSIS);
+                        name_rc.left = prefix.right + sc(4);
+                        let mut slash = RECT { right: name_rc.left + sc(7), ..name_rc };
+                        draw_text(mem, "/", &mut slash, path_fg, p.font_path, text_flags);
+                        name_rc.left = slash.right + sc(3);
                     }
-                    draw_text(mem, leaf_of(&entry.path), &mut name_rc,
-                        readable_on(bg, if entry.dead { t.path_fg } else { t.fg }), p.font_name,
-                        text_flags | DT_END_ELLIPSIS);
-                    let mut path_rc = RECT { top: top + sc(22), ..text_row };
-                    draw_text(mem, &entry.path, &mut path_rc, readable_on(bg, t.path_fg),
-                        p.font_path, text_flags | DT_PATH_ELLIPSIS);
+                    draw_text(
+                        mem,
+                        leaf_of(&entry.path),
+                        &mut name_rc,
+                        name_fg,
+                        p.font_name,
+                        text_flags | DT_END_ELLIPSIS,
+                    );
+                    let mut path_rc = RECT {
+                        top: mid,
+                        bottom: row.bottom - sc(2),
+                        ..text_row
+                    };
+                    draw_text(
+                        mem,
+                        &entry.path,
+                        &mut path_rc,
+                        path_fg,
+                        p.font_path,
+                        text_flags | DT_PATH_ELLIPSIS,
+                    );
                 }
             });
 
             if let Some((top, h)) = thumb {
-                let sw = sc(5);
+                let sw = sc(4);
                 let left = area.right - sw - sc(1);
                 let bar = RECT { left, top: area.top + top, right: left + sw, bottom: area.top + top + h };
-                paint::round_rect(mem, bar, sw, t.thumb, None, t.bg);
+                paint::round_rect(mem, bar, sw, t.thumb, None, t.shell_bg);
             }
         });
     });

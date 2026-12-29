@@ -29,6 +29,124 @@ pub fn highlight_segments<'a>(name: &'a str, ranges: &[(u16, u16)]) -> Vec<(&'a 
     }
 }
 
+/// 将完整文件名的命中区间裁剪并映射到 `name[slice_start..slice_end]` 子串上。
+fn slice_highlight_segments<'a>(
+    name: &'a str,
+    ranges: &[(u16, u16)],
+    slice_start: usize,
+    slice_end: usize,
+) -> Vec<(&'a str, bool)> {
+    let Some(whole) = name.get(slice_start..slice_end) else {
+        return Vec::new();
+    };
+    if whole.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cursor = slice_start;
+    for &(rs, re) in ranges {
+        let s = (rs as usize).max(slice_start).min(slice_end);
+        let e = (re as usize).max(slice_start).min(slice_end);
+        if s >= e {
+            continue;
+        }
+        if !name.is_char_boundary(s) || !name.is_char_boundary(e) {
+            return vec![(whole, false)];
+        }
+        if s > cursor {
+            if let Some(before) = name.get(cursor..s) {
+                if !before.is_empty() {
+                    out.push((before, false));
+                }
+            }
+        }
+        if let Some(hit) = name.get(s..e) {
+            if !hit.is_empty() {
+                out.push((hit, true));
+            }
+        }
+        cursor = e;
+    }
+    if cursor < slice_end {
+        if let Some(rest) = name.get(cursor..slice_end) {
+            if !rest.is_empty() {
+                out.push((rest, false));
+            }
+        }
+    }
+    out
+}
+
+/// 超长文件名按中部省略拆分后的分段结果：首尾均保留精确的命中高亮信息，且绝不重字。
+#[derive(Debug, PartialEq, Eq)]
+pub enum MiddleEllipsis<'a> {
+    Full(Vec<(&'a str, bool)>),
+    Split {
+        head: Vec<(&'a str, bool)>,
+        tail: Vec<(&'a str, bool)>,
+    },
+}
+
+/// 在 `max_width` 内为文件名计算中部省略分段：
+/// - 放得下整串时直接返回 `Full`；
+/// - 放不下时优先保留末尾 `tail_chars` 个字符（版本号与扩展名），前段按剩余预算严格截在
+///   被省略字符之前，确保中间始终至少省略 1 个字符、首尾不重字，且首尾均保留命中高亮。
+pub fn split_middle_ellipsis<'a>(
+    name: &'a str,
+    ranges: &[(u16, u16)],
+    tail_chars: usize,
+    max_width: i32,
+    ellipsis_w: i32,
+    mut measure: impl FnMut(&str) -> i32,
+) -> MiddleEllipsis<'a> {
+    if max_width <= 0 || name.is_empty() || measure(name) <= max_width {
+        return MiddleEllipsis::Full(highlight_segments(name, ranges));
+    }
+    let char_starts: Vec<usize> = name.char_indices().map(|(i, _)| i).collect();
+    let total_chars = char_starts.len();
+    if total_chars <= 2 || ellipsis_w >= max_width {
+        return MiddleEllipsis::Full(highlight_segments(name, ranges));
+    }
+
+    // 至少保留 1 个首字符 + 至少省略 1 个中间字符，因此尾部最多保留 total_chars - 2 个字符。
+    let mut keep_tail = tail_chars.min(total_chars - 2);
+    let mut chosen_tail: Option<(usize, usize, i32)> = None;
+    while keep_tail >= 1 {
+        let tail_char_idx = total_chars - keep_tail;
+        let tail_start = char_starts[tail_char_idx];
+        let tail_w = measure(&name[tail_start..]);
+        let first_char_end = char_starts[1];
+        let min_head_w = measure(&name[..first_char_end]);
+        if min_head_w + ellipsis_w + tail_w <= max_width {
+            chosen_tail = Some((tail_char_idx, tail_start, tail_w));
+            break;
+        }
+        keep_tail -= 1;
+    }
+
+    let Some((tail_char_idx, tail_start, tail_w)) = chosen_tail else {
+        return MiddleEllipsis::Full(highlight_segments(name, ranges));
+    };
+
+    let head_budget = max_width - ellipsis_w - tail_w;
+    // 中间至少省略 1 个字符：head 最多取到 tail_char_idx - 1 个字符。
+    let max_head_chars = tail_char_idx - 1;
+    let mut head_chars = 1usize;
+    while head_chars < max_head_chars {
+        let next_end = char_starts[head_chars + 1];
+        if measure(&name[..next_end]) <= head_budget {
+            head_chars += 1;
+        } else {
+            break;
+        }
+    }
+    let head_end = char_starts[head_chars];
+    MiddleEllipsis::Split {
+        head: slice_highlight_segments(name, ranges, 0, head_end),
+        tail: slice_highlight_segments(name, ranges, tail_start, name.len()),
+    }
+}
+
 /// 路径的父目录。`D:\a\b` → `D:\a`，`D:\a` → `D:\`，`D:\` → `D:\`。
 pub fn parent_of(path: &str) -> &str {
     let trimmed = path.trim_end_matches('\\');
@@ -157,5 +275,50 @@ mod tests {
         assert!(!is_partial_selection(0, 3, 3));
         assert!(is_partial_selection(0, 2, 3));
         assert!(is_partial_selection(1, 3, 3));
+    }
+
+    #[test]
+    fn middle_ellipsis_preserves_tail_highlights_without_overlap() {
+        let measure = |s: &str| s.chars().count() as i32 * 10;
+        let name = "2026年度财务审计报告_最终提交版_v04.12.pdf";
+        // 命中 “2026”(0..4) 和尾部 “v04”(尾部版本号) 以及 “.pdf”
+        let v_pos = name.find("v04").unwrap() as u16;
+        let pdf_pos = name.find(".pdf").unwrap() as u16;
+        let ranges = [(0u16, 4u16), (v_pos, v_pos + 3), (pdf_pos, pdf_pos + 4)];
+
+        // 宽度充足时返回完整分段
+        assert!(matches!(
+            split_middle_ellipsis(name, &ranges, 12, 1000, 10, measure),
+            MiddleEllipsis::Full(_)
+        ));
+
+        // 宽度受限时保留尾部 12 字且前后两段均带命中高亮、中间无重叠字符
+        let split = split_middle_ellipsis(name, &ranges, 12, 200, 10, measure);
+        match split {
+            MiddleEllipsis::Split { head, tail } => {
+                let head_str: String = head.iter().map(|(s, _)| *s).collect();
+                let tail_str: String = tail.iter().map(|(s, _)| *s).collect();
+                assert_eq!(tail_str.chars().count(), 12);
+                assert!(head_str.starts_with("2026"));
+                assert!(head.iter().any(|(s, hit)| *s == "2026" && *hit));
+                assert!(tail.iter().any(|(s, hit)| *s == "v04" && *hit));
+                assert!(tail.iter().any(|(s, hit)| *s == ".pdf" && *hit));
+                // 首尾拼接长度严格小于原名（至少省略 1 字符，无重字）
+                assert!(head_str.len() + tail_str.len() < name.len());
+            }
+            other => panic!("expected Split, got {other:?}"),
+        }
+
+        // 略超宽的短名（13 字符，尾保留 12 字符无法留出首字+省略）会自动收缩尾部以防重字
+        let short = "abcdefghijklm";
+        match split_middle_ellipsis(short, &[(10, 13)], 12, 120, 10, measure) {
+            MiddleEllipsis::Split { head, tail } => {
+                let h: String = head.iter().map(|(s, _)| *s).collect();
+                let t: String = tail.iter().map(|(s, _)| *s).collect();
+                assert!(h.len() + t.len() < short.len());
+                assert!(tail.iter().any(|(s, hit)| *s == "klm" && *hit));
+            }
+            other => panic!("expected Split, got {other:?}"),
+        }
     }
 }
