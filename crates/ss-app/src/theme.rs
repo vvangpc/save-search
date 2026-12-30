@@ -183,3 +183,34 @@ pub fn apply_window(hwnd: HWND) {
         );
     }
 }
+
+/// 按界面风格换算等效渲染 DPI：
+/// - 紧凑模式保持系统原始 DPI（100% 对应 96）；
+/// - 常规模式按 29/24（116/96，约 +20.8%）等比放大，在各标准系统缩放档位下均无取整误差。
+pub fn scaled_dpi(raw_dpi: i32, density: ss_config::UiDensity) -> i32 {
+    let base = raw_dpi.max(96);
+    match density {
+        ss_config::UiDensity::Compact => base,
+        ss_config::UiDensity::Regular => (base * 29 + 12) / 24,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ss_config::UiDensity;
+
+    #[test]
+    fn scaled_dpi_matches_exact_windows_steps() {
+        for raw in [96, 120, 144, 168, 192] {
+            assert_eq!(scaled_dpi(raw, UiDensity::Compact), raw);
+        }
+        assert_eq!(scaled_dpi(96, UiDensity::Regular), 116);
+        assert_eq!(scaled_dpi(120, UiDensity::Regular), 145);
+        assert_eq!(scaled_dpi(144, UiDensity::Regular), 174);
+        assert_eq!(scaled_dpi(168, UiDensity::Regular), 203);
+        assert_eq!(scaled_dpi(192, UiDensity::Regular), 232);
+        assert_eq!(scaled_dpi(72, UiDensity::Compact), 96);
+        assert_eq!(scaled_dpi(72, UiDensity::Regular), 116);
+    }
+}

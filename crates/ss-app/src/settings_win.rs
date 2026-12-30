@@ -48,9 +48,9 @@ const TOAST_MS: u32 = 1800;
 /// 跨线程句柄：仅用于在设置窗打开期间投递异步刷新与错误提示消息。
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// 逻辑尺寸（96 DPI，紧凑型 FlClash Bento 仪表盘）。
+/// 逻辑尺寸（96 DPI，FlClash Bento 仪表盘基准网格）。
 const WINDOW_W: i32 = 740;
-const WINDOW_H: i32 = 520;
+const WINDOW_H: i32 = 560;
 const NAV_W: i32 = 156;
 const WIDE_MIN: i32 = 560;
 const HEADER_H: i32 = 38;
@@ -126,6 +126,7 @@ enum Hit {
     Tab(Tab),
     Edit(usize),
     Flag(Flag),
+    Density(ss_config::UiDensity),
     Drive(char),
     Rebuild,
     Add(Folders),
@@ -361,6 +362,7 @@ struct SUi {
     show_recent: bool,
     show_open: bool,
     popup_colors: ss_config::PopupColors,
+    density: ss_config::UiDensity,
     saved_hotkey: String,
     saved_limit: usize,
     saved_recent_max: usize,
@@ -861,7 +863,10 @@ unsafe fn create() -> windows::core::Result<()> {
         None,
     )?;
 
-    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let mut s = ss_config::load_settings();
+    s.autostart = crate::autostart::displayed();
+    let raw_dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let dpi = theme::scaled_dpi(raw_dpi, s.ui_density);
     let sc = |v: i32| v * dpi / 96;
 
     let mut mi = MONITORINFO {
@@ -905,8 +910,6 @@ unsafe fn create() -> windows::core::Result<()> {
         None,
     )?;
 
-    let mut s = ss_config::load_settings();
-    s.autostart = crate::autostart::displayed();
     let fonts = make_fonts(dpi);
     let make_edit = |value: &str, style: u32, font: HFONT| -> HWND {
         let v = crate::wide(value);
@@ -971,6 +974,7 @@ unsafe fn create() -> windows::core::Result<()> {
             show_recent: s.popup_show_recent,
             show_open: s.popup_show_open,
             popup_colors: s.popup_colors,
+            density: s.ui_density,
             saved_hotkey: s.hotkey,
             saved_limit: s.result_limit,
             saved_recent_max: s.recent_max,
@@ -1180,7 +1184,7 @@ impl Walk<'_> {
             y += 108 + GAP;
         }
 
-        // ---- Row 2: 3 列快捷开关小卡（与后两页双向联动） ----
+        // ---- Row 2: 2×2 四宫格快捷卡片（与后两页及界面风格双向联动） ----
         let quick_items = [
             (
                 "快选浮窗",
@@ -1206,18 +1210,24 @@ impl Walk<'_> {
         ];
         let q_h = 50;
         if multi_col {
-            let qw = (content_w - GAP * 2) / 3;
-            for (i, (title, sub, glyph, on, flag)) in quick_items.into_iter().enumerate() {
-                let qx = SIDE + i as i32 * (qw + GAP);
-                self.draw_quick_toggle_card(qx, y, qw, q_h, title, sub, glyph, on, flag);
-            }
-            y += q_h + GAP;
+            let qw = (content_w - GAP) / 2;
+            let right_w = content_w - GAP - qw;
+            let (t0, s0, g0, on0, f0) = quick_items[0];
+            let (t1, s1, g1, on1, f1) = quick_items[1];
+            let (t2, s2, g2, on2, f2) = quick_items[2];
+            self.draw_quick_toggle_card(SIDE, y, qw, q_h, t0, s0, g0, on0, f0);
+            self.draw_quick_toggle_card(SIDE + qw + GAP, y, right_w, q_h, t1, s1, g1, on1, f1);
+            let row2_y = y + q_h + GAP;
+            self.draw_quick_toggle_card(SIDE, row2_y, qw, q_h, t2, s2, g2, on2, f2);
+            self.draw_density_card(SIDE + qw + GAP, row2_y, right_w, q_h);
+            y += q_h * 2 + GAP * 2;
         } else {
             for (title, sub, glyph, on, flag) in quick_items {
                 self.draw_quick_toggle_card(SIDE, y, content_w, q_h, title, sub, glyph, on, flag);
                 y += q_h + 6;
             }
-            y += 2;
+            self.draw_density_card(SIDE, y, content_w, q_h);
+            y += q_h + GAP;
         }
 
         // ---- Row 3: 本机磁盘卷纯白大卡 ----
@@ -1697,6 +1707,108 @@ impl Walk<'_> {
             DT_LEFT | DT_END_ELLIPSIS,
         );
         self.hits.push((self.rect(x, y, w, h), hit));
+    }
+
+    unsafe fn draw_density_card(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.card(x, y, w, h, 14);
+        let icon_rc = self.rect(x + 9, y + (h - 28) / 2, 28, 28);
+        if let Some(hdc) = self.hdc {
+            paint::round_rect(hdc, icon_rc, self.sc(9), self.t.accent, None, self.t.bg);
+        }
+        self.text(
+            "\u{E740}",
+            icon_rc,
+            self.t.accent_fg,
+            self.u.fonts.icon,
+            DT_CENTER,
+        );
+
+        let track_w = 96;
+        let track_h = 28;
+        let track_x = x + w - 9 - track_w;
+        let track_y = y + (h - track_h) / 2;
+        let track_rc = self.rect(track_x, track_y, track_w, track_h);
+        if let Some(hdc) = self.hdc {
+            paint::round_rect(
+                hdc,
+                track_rc,
+                (track_rc.bottom - track_rc.top) / 2,
+                self.t.track_bg,
+                None,
+                self.t.bg,
+            );
+        }
+
+        let pad = 2;
+        let seg_w = (track_w - pad * 2) / 2;
+        let seg_h = track_h - pad * 2;
+        let opts = [
+            ("常规", ss_config::UiDensity::Regular),
+            ("紧凑", ss_config::UiDensity::Compact),
+        ];
+        for (idx, (label, mode)) in opts.into_iter().enumerate() {
+            let sx = track_x + pad + idx as i32 * seg_w;
+            let sw = if idx == 0 {
+                seg_w
+            } else {
+                track_w - pad * 2 - seg_w
+            };
+            let seg_rc = self.rect(sx, track_y + pad, sw, seg_h);
+            let hit = Hit::Density(mode);
+            let active = self.u.density == mode;
+            let hovered = self.u.hover == Some(hit);
+            if let Some(hdc) = self.hdc {
+                if active {
+                    paint::round_rect(
+                        hdc,
+                        seg_rc,
+                        (seg_rc.bottom - seg_rc.top) / 2,
+                        self.t.accent,
+                        None,
+                        self.t.track_bg,
+                    );
+                } else if hovered {
+                    paint::round_rect(
+                        hdc,
+                        seg_rc,
+                        (seg_rc.bottom - seg_rc.top) / 2,
+                        self.t.hover_bg,
+                        None,
+                        self.t.track_bg,
+                    );
+                }
+            }
+            let fg = if active {
+                self.t.accent_fg
+            } else if hovered {
+                self.t.fg
+            } else {
+                self.t.path_fg
+            };
+            self.text(label, seg_rc, fg, self.u.fonts.semi, DT_CENTER);
+            self.hits.push((seg_rc, hit));
+        }
+
+        let text_x = x + 44;
+        let text_w = (track_x - text_x - 6).max(20);
+        let sub = match self.u.density {
+            ss_config::UiDensity::Regular => "常规模式",
+            ss_config::UiDensity::Compact => "紧凑模式",
+        };
+        self.text(
+            "界面风格",
+            self.rect(text_x, y + 8, text_w, 17),
+            self.t.fg,
+            self.u.fonts.semi,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+        self.text(
+            sub,
+            self.rect(text_x, y + 26, text_w, 15),
+            self.t.path_fg,
+            self.u.fonts.small,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
     }
 
     /// 第 2 页：搜索规则（Bento 双列热键/上限白卡 + 开关白卡 + 排除/预设双卡）。
@@ -2851,6 +2963,30 @@ unsafe fn run_hit(hit: Hit) {
             }
             invalidate_content();
         }
+        Hit::Density(next_density) => {
+            let unchanged = SUI.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .is_some_and(|u| u.density == next_density)
+            });
+            if unchanged {
+                return;
+            }
+            let save_res = ss_config::update_settings(|s| s.ui_density = next_density);
+            apply_settings_density(next_density);
+            crate::searchwin::apply_density(next_density);
+            crate::dlgpopup::apply_density(next_density);
+            match save_res {
+                Ok(()) => {
+                    let msg = match next_density {
+                        ss_config::UiDensity::Regular => "已切换为常规模式",
+                        ss_config::UiDensity::Compact => "已切换为紧凑模式",
+                    };
+                    flash_toast(msg.into(), false);
+                }
+                Err(e) => flash_toast(format!("保存失败：{e}"), true),
+            }
+        }
         Hit::Color(which) => {
             let Some((hwnd, mut colors)) =
                 SUI.with(|c| c.borrow().as_ref().map(|u| (u.hwnd, u.popup_colors)))
@@ -3051,8 +3187,79 @@ unsafe fn update_hover(hwnd: HWND, hit: Option<Hit>) {
     }
 }
 
+unsafe fn apply_settings_density(next_density: ss_config::UiDensity) {
+    let Some((hwnd, old_dpi)) =
+        SUI.with(|c| c.borrow().as_ref().map(|u| (u.hwnd, u.dpi.max(1))))
+    else {
+        return;
+    };
+    let raw_dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let new_dpi = theme::scaled_dpi(raw_dpi, next_density);
+    let fonts = make_fonts(new_dpi);
+    let old = SUI.with(|c| {
+        c.borrow_mut().as_mut().map(|u| {
+            let old = u.fonts;
+            u.density = next_density;
+            u.scroll = u.scroll * new_dpi / old_dpi;
+            u.fonts = fonts;
+            u.dpi = new_dpi;
+            u.hover = None;
+            (old, u.edits)
+        })
+    });
+    let Some((old, edits)) = old else {
+        return;
+    };
+    for e in edits {
+        send(e, WM_SETFONT, fonts.mono.0 as usize, 1);
+    }
+    delete_fonts(old);
+    if !IsZoomed(hwnd).as_bool() {
+        let mut cur = RECT::default();
+        if GetWindowRect(hwnd, &mut cur).is_ok() {
+            let cur_w = cur.right - cur.left;
+            let cur_h = cur.bottom - cur.top;
+            let cx = (cur.left + cur.right) / 2;
+            let cy = (cur.top + cur.bottom) / 2;
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let wr = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                mi.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: GetSystemMetrics(SM_CXSCREEN),
+                    bottom: GetSystemMetrics(SM_CYSCREEN),
+                }
+            };
+            let min_w = 340 * new_dpi / 96;
+            let min_h = 300 * new_dpi / 96;
+            let max_w = (wr.right - wr.left - 16 * new_dpi / 96).max(min_w);
+            let max_h = (wr.bottom - wr.top - 24 * new_dpi / 96).max(min_h);
+            let new_w = ((cur_w * new_dpi + old_dpi / 2) / old_dpi).clamp(min_w, max_w);
+            let new_h = ((cur_h * new_dpi + old_dpi / 2) / old_dpi).clamp(min_h, max_h);
+            let new_x = (cx - new_w / 2).clamp(wr.left, (wr.right - new_w).max(wr.left));
+            let new_y = (cy - new_h / 2).clamp(wr.top, (wr.bottom - new_h).max(wr.top));
+            let _ = MoveWindow(hwnd, new_x, new_y, new_w, new_h, true);
+        }
+    }
+    layout_content();
+    invalidate_content();
+    invalidate_frame();
+}
+
 unsafe fn on_dpi_changed(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
-    let new_dpi = ((wp.0 & 0xFFFF) as i32).max(96);
+    let raw_dpi = ((wp.0 & 0xFFFF) as i32).max(96);
+    let density = SUI.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map_or(ss_config::UiDensity::Regular, |u| u.density)
+    });
+    let new_dpi = theme::scaled_dpi(raw_dpi, density);
     let fonts = make_fonts(new_dpi);
     let old = SUI.with(|c| {
         c.borrow_mut().as_mut().map(|u| {
@@ -3235,7 +3442,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_GETMINMAXINFO => {
             let info = &mut *(lp.0 as *mut MINMAXINFO);
-            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let raw_dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let density = SUI.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map_or_else(|| ss_config::load_settings().ui_density, |u| u.density)
+            });
+            let dpi = theme::scaled_dpi(raw_dpi, density);
             info.ptMinTrackSize.x = 340 * dpi / 96;
             info.ptMinTrackSize.y = 300 * dpi / 96;
             LRESULT(0)

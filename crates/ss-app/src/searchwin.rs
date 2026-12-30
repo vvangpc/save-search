@@ -467,8 +467,10 @@ pub fn init(catalog: SharedCatalog) -> windows::core::Result<HWND> {
             None,
         )?;
 
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let raw_dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let dpi = theme::scaled_dpi(raw_dpi, ss_config::load_settings().ui_density);
         let sc = |v: i32| v * dpi / 96;
+        let _ = MoveWindow(hwnd, 0, 0, sc(WIN_W), sc(WIN_H), false);
 
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -815,8 +817,17 @@ fn animations_enabled() -> bool {
     on.as_bool()
 }
 
-unsafe fn on_dpi_changed(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
-    let dpi = ((wp.0 & 0xFFFF) as i32).max(96);
+fn home_extra_h(dpi: i32) -> i32 {
+    let sc = |v: i32| v * dpi / 96;
+    let hint_rows = HINTS.len().div_ceil(2) as i32;
+    sc(34) + sc(30) * hint_rows + sc(16)
+}
+
+unsafe fn apply_effective_dpi(dpi: i32) -> bool {
+    let same = UI.with(|c| c.borrow().as_ref().is_some_and(|u| u.dpi == dpi));
+    if same {
+        return false;
+    }
     let fonts = make_fonts(dpi);
     let Some((old, edit, cats)) = UI.with(|c| {
         c.borrow_mut().as_mut().map(|u| {
@@ -840,15 +851,17 @@ unsafe fn on_dpi_changed(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
             u.font_icon = fonts.icon;
             u.font_chevron = fonts.chevron;
             u.item_h = if u.query_text.is_empty() { ITEM_H } else { GROUP_ROW_H } * dpi / 96;
-            u.extra_h = u.extra_h * dpi / old_dpi;
-            u.combo_w = u.combo_w * dpi / old_dpi;
+            u.extra_h = if u.query_text.is_empty() { home_extra_h(dpi) } else { 0 };
+            u.combo_w = (u.combo_w * dpi + old_dpi / 2) / old_dpi;
             u.scroll_y = u.scroll_y * dpi as f32 / old_dpi as f32;
             u.target_y = u.scroll_y;
+            u.tip_frame = None;
+            u.tab_widths.clear();
             u.dpi = dpi;
             (old, u.edit, u.cats.clone())
         })
     }) else {
-        return;
+        return false;
     };
     set_font(edit, fonts.query);
     for b in &cats {
@@ -857,6 +870,40 @@ unsafe fn on_dpi_changed(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
     for f in old {
         let _ = DeleteObject(HGDIOBJ(f.0));
     }
+    true
+}
+
+/// 切换界面风格（常规 / 紧凑）时实时同步搜索窗字号、行高与窗口尺寸。
+pub fn apply_density(density: ss_config::UiDensity) {
+    let Some((hwnd, _, _)) = handles() else {
+        return;
+    };
+    unsafe {
+        let raw_dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let new_dpi = theme::scaled_dpi(raw_dpi, density);
+        let old_dpi = UI.with(|c| c.borrow().as_ref().map_or(new_dpi, |u| u.dpi)).max(1);
+        if !apply_effective_dpi(new_dpi) {
+            return;
+        }
+        if IsWindowVisible(hwnd).as_bool() {
+            center(hwnd);
+        } else {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                let nw = ((r.right - r.left) * new_dpi + old_dpi / 2) / old_dpi;
+                let nh = ((r.bottom - r.top) * new_dpi + old_dpi / 2) / old_dpi;
+                let _ = MoveWindow(hwnd, r.left, r.top, nw, nh, false);
+            }
+            update_combo_width();
+        }
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
+
+unsafe fn on_dpi_changed(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+    let raw_dpi = ((wp.0 & 0xFFFF) as i32).max(96);
+    let dpi = theme::scaled_dpi(raw_dpi, ss_config::load_settings().ui_density);
+    apply_effective_dpi(dpi);
     let r = &*(lp.0 as *const RECT);
     let _ = MoveWindow(hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
     update_combo_width();
@@ -869,25 +916,28 @@ unsafe fn center(hwnd: HWND) {
     let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
     let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-    let dpi = (dpi_x as i32).max(96);
-    let w = WIN_W * dpi / 96;
-    let h = WIN_H * dpi / 96;
+    let raw_dpi = (dpi_x as i32).max(96);
+    let dpi = theme::scaled_dpi(raw_dpi, ss_config::load_settings().ui_density);
+    apply_effective_dpi(dpi);
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    let (x, y) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
         let wr = mi.rcWork;
-        (
-            wr.left + (wr.right - wr.left - w) / 2,
-            wr.top + (wr.bottom - wr.top - h) / 4,
-        )
+        let w = (WIN_W * dpi / 96).min((wr.right - wr.left - 16 * dpi / 96).max(1));
+        let h = (WIN_H * dpi / 96).min((wr.bottom - wr.top - 24 * dpi / 96).max(1));
+        let x = wr.left + (wr.right - wr.left - w) / 2;
+        let y = (wr.top + (wr.bottom - wr.top - h) / 4).max(wr.top);
+        let _ = MoveWindow(hwnd, x, y, w, h, true);
     } else {
+        let w = WIN_W * dpi / 96;
+        let h = WIN_H * dpi / 96;
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
-        ((sw - w) / 2, (sh - h) / 4)
-    };
-    let _ = MoveWindow(hwnd, x, y, w, h, true);
+        let _ = MoveWindow(hwnd, (sw - w) / 2, (sh - h) / 4, w, h, true);
+    }
+    update_combo_width();
 }
 
 fn get_text(edit: HWND) -> String {
@@ -1196,9 +1246,9 @@ fn show_results(
         return;
     };
     // 2 列可点击语法芯片卡片的高度（紧凑 Bento 白卡）
-    let hint_rows = HINTS.len().div_ceil(2) as i32;
+    let dpi = UI.with(|c| c.borrow().as_ref().map_or(96, |u| u.dpi));
     let extra_h = if query.is_empty() {
-        sc_dpi(34) + sc_dpi(30) * hint_rows + sc_dpi(16)
+        home_extra_h(dpi)
     } else {
         0
     };

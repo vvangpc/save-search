@@ -290,12 +290,35 @@ impl Default for PopupColors {
     }
 }
 
+/// 界面尺寸风格：常规模式（默认，整体放大约 20%）或紧凑模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    #[default]
+    Regular,
+    Compact,
+}
+
+fn deserialize_ui_density<'de, D>(deserializer: D) -> Result<UiDensity, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v.as_str() {
+        Some(s) if s.eq_ignore_ascii_case("compact") => UiDensity::Compact,
+        _ => UiDensity::Regular,
+    })
+}
+
 /// 全局设置（settings.json）。`#[serde(default)]` 保证旧文件缺字段时用默认值。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// 主题。只保留字段以便读取旧配置文件，任何旧值都能正常加载。
     pub theme: String,
+    /// 界面尺寸风格：常规模式（默认）或紧凑模式
+    #[serde(default, deserialize_with = "deserialize_ui_density")]
+    pub ui_density: UiDensity,
     /// 索引的盘符（大写）；空 = 全部固定 NTFS 盘
     pub indexed_drives: Vec<char>,
     /// 预设文件夹（完整路径）：出现在搜索范围下拉框中，选中后只在该文件夹子树内搜索
@@ -332,6 +355,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: "business_light".into(),
+            ui_density: UiDensity::Regular,
             indexed_drives: Vec::new(),
             preset_folders: Vec::new(),
             result_limit: 200,
@@ -531,6 +555,34 @@ mod tests {
         assert_eq!(partial.popup_colors, PopupColors { enabled: false, open: 0x00FF_FFFF, ..defaults });
         let bytes = serde_json::to_vec(&partial).unwrap();
         assert_eq!(parse_settings(&bytes).unwrap(), partial);
+    }
+
+    #[test]
+    fn ui_density_defaults_to_regular_and_tolerates_unknown_values() {
+        assert_eq!(parse_settings(b"{}").unwrap().ui_density, UiDensity::Regular);
+
+        let compact = parse_settings(br#"{"ui_density":"compact"}"#).unwrap();
+        assert_eq!(compact.ui_density, UiDensity::Compact);
+        let compact_upper = parse_settings(br#"{"ui_density":"COMPACT"}"#).unwrap();
+        assert_eq!(compact_upper.ui_density, UiDensity::Compact);
+        let compact_json = serde_json::to_string(&compact).unwrap();
+        assert!(compact_json.contains(r#""ui_density":"compact""#));
+        assert_eq!(parse_settings(compact_json.as_bytes()).unwrap(), compact);
+
+        let regular = parse_settings(br#"{"ui_density":"regular"}"#).unwrap();
+        assert_eq!(regular.ui_density, UiDensity::Regular);
+        let regular_json = serde_json::to_string(&regular).unwrap();
+        assert!(regular_json.contains(r#""ui_density":"regular""#));
+        assert_eq!(parse_settings(regular_json.as_bytes()).unwrap(), regular);
+
+        assert_eq!(
+            parse_settings(br#"{"ui_density":"unknown"}"#).unwrap().ui_density,
+            UiDensity::Regular
+        );
+        assert_eq!(
+            parse_settings(br#"{"ui_density":123}"#).unwrap().ui_density,
+            UiDensity::Regular
+        );
     }
 
     #[test]

@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-30
+
+### 新增
+
+- 设置页首页「仪表盘」新增「界面风格」快捷卡片，支持在「常规模式」与「紧凑模式」之间一键切换；点击后设置页、搜索主窗与保存／打开快选浮窗同步实时缩放生效，无需重启。
+
+### 变更
+
+- 默认界面风格设为「常规模式」（整体字号、行高、留白与默认窗口尺寸放大约 20%，提升日常阅读清晰度），保留原尺寸作为「紧凑模式」；设置页「仪表盘」快捷开关区同步调整为两行两列四宫格布局。
+
 ## [0.8.0] - 2026-12-29
 
 ### 新增
@@ -219,7 +229,8 @@
 
 - 首个版本：NTFS 文件搜索、保存和打开对话框位置快选、托盘常驻。
 
-[Unreleased]: https://github.com/vvangpc/save-search/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/vvangpc/save-search/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/vvangpc/save-search/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/vvangpc/save-search/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/vvangpc/save-search/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/vvangpc/save-search/compare/v0.5.0...v0.6.0

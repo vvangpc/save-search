@@ -206,7 +206,8 @@ pub fn init() -> windows::core::Result<()> {
             None,
         )?;
 
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let raw_dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let dpi = theme::scaled_dpi(raw_dpi, ss_config::load_settings().ui_density);
         let (font_name, font_path, font_group, font_title) = make_fonts(dpi);
         let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -465,6 +466,7 @@ pub fn show_for(dialog: HWND) {
         return;
     };
     let s = ss_config::load_settings();
+    apply_density(s.ui_density);
     let (same_dialog, open_cache, old_entries) = POPUP.with(|c| {
         c.borrow()
             .as_ref()
@@ -642,6 +644,47 @@ fn on_nav_done(outcome: NavOutcome) {
             }
             set_notice(Some(nav_error_text(&e)));
         }
+    }
+}
+
+unsafe fn apply_effective_dpi(dpi: i32) {
+    let same = POPUP.with(|c| c.borrow().as_ref().is_some_and(|p| p.dpi == dpi));
+    if same {
+        return;
+    }
+    let (font_name, font_path, font_group, font_title) = make_fonts(dpi);
+    let item_h = dpi * ITEM_H / 96;
+    let old = POPUP.with(|c| {
+        c.borrow_mut().as_mut().map(|p| {
+            let old = [p.font_name, p.font_path, p.font_group, p.font_title];
+            let old_dpi = p.dpi.max(1);
+            p.font_name = font_name;
+            p.font_path = font_path;
+            p.font_group = font_group;
+            p.font_title = font_title;
+            p.item_h = item_h;
+            p.scroll_y = p.scroll_y * dpi as f32 / old_dpi as f32;
+            p.dpi = dpi;
+            old
+        })
+    });
+    for f in old.into_iter().flatten() {
+        let _ = DeleteObject(HGDIOBJ(f.0));
+    }
+    if let Some(tip) = POPUP.with(|c| c.borrow().as_ref().map(|p| p.tooltip)) {
+        send(tip, TTM_SETMAXTIPWIDTH, 0, (dpi * MAX_WIDTH / 96) as isize);
+    }
+    relayout();
+}
+
+/// 切换界面风格（常规 / 紧凑）时实时同步浮窗字号、行高与尺寸。
+pub fn apply_density(density: ss_config::UiDensity) {
+    let Some(hwnd) = popup_hwnd() else {
+        return;
+    };
+    unsafe {
+        let raw_dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        apply_effective_dpi(theme::scaled_dpi(raw_dpi, density));
     }
 }
 
@@ -1419,30 +1462,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            let dpi = ((wp.0 & 0xFFFF) as i32).max(96);
-            let (font_name, font_path, font_group, font_title) = make_fonts(dpi);
-            let item_h = dpi * ITEM_H / 96;
-            let old = POPUP.with(|c| {
-                c.borrow_mut().as_mut().map(|p| {
-                    let old = [p.font_name, p.font_path, p.font_group, p.font_title];
-                    let old_dpi = p.dpi.max(1);
-                    p.font_name = font_name;
-                    p.font_path = font_path;
-                    p.font_group = font_group;
-                    p.font_title = font_title;
-                    p.item_h = item_h;
-                    p.scroll_y = p.scroll_y * dpi as f32 / old_dpi as f32;
-                    p.dpi = dpi;
-                    old
-                })
-            });
-            for f in old.into_iter().flatten() {
-                let _ = DeleteObject(HGDIOBJ(f.0));
-            }
-            if let Some(tip) = POPUP.with(|c| c.borrow().as_ref().map(|p| p.tooltip)) {
-                send(tip, TTM_SETMAXTIPWIDTH, 0, (dpi * MAX_WIDTH / 96) as isize);
-            }
-            relayout();
+            let raw_dpi = ((wp.0 & 0xFFFF) as i32).max(96);
+            let dpi = theme::scaled_dpi(raw_dpi, ss_config::load_settings().ui_density);
+            apply_effective_dpi(dpi);
             LRESULT(0)
         }
         WM_CONTEXTMENU => {
