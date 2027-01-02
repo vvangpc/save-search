@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2021"
-version = "0.9.0"
+version = "0.10.0"
 license = "MIT"
 authors = ["SaveSearch"]
 
@@ -37,6 +37,13 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# 搜索扫描核心与字节匹配热路径定向开启最高速度优化，UI 层维持 "z" 控体积
+[profile.release.package.ss-core]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
 
 # 开发期保持较快编译
 [profile.dev]

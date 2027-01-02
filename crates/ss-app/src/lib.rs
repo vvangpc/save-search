@@ -13,6 +13,7 @@ mod searchwin;
 mod settings_win;
 mod theme;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -23,6 +24,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
+use windows::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -64,6 +66,10 @@ static SEARCH_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_SYNC: AtomicU64 = AtomicU64::new(0);
 static CACHE_PUBLISH: Mutex<()> = Mutex::new(());
 static REBUILDING: AtomicBool = AtomicBool::new(false);
+/// 正在进行轻量遍历的非 NTFS 移动盘取消令牌表（防重扫且拔出时可立即中止）。
+static ACTIVE_WALK_SCANS: Mutex<BTreeMap<char, Arc<AtomicBool>>> = Mutex::new(BTreeMap::new());
+/// 上一次观测到的逻辑盘符位掩码，用于在通用设备事件下精准捕获插拔盘符。
+static LAST_DRIVE_MASK: AtomicU32 = AtomicU32::new(0);
 
 /// 当前是否正在后台重建索引（供仪表盘展示动画与状态胶囊）。
 pub(crate) fn is_rebuilding() -> bool {
@@ -206,14 +212,159 @@ fn start_index_loading(
     })
 }
 
+/// 将卷广播位掩码拆解为大写盘符列表（跳过软驱 A/B）。
+fn letters_from_mask(mask: u32) -> Vec<char> {
+    (2..26u32)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| (b'A' + i as u8) as char)
+        .collect()
+}
+
+fn drive_present(letter: char) -> bool {
+    let up = letter.to_ascii_uppercase();
+    up.is_ascii_uppercase()
+        && (unsafe { GetLogicalDrives() } & (1u32 << (up as u32 - b'A' as u32))) != 0
+}
+
+/// 后台对单个可移动/非 NTFS 盘做轻量目录遍历并热插进 `Catalog`（零句柄驻留，不落盘）。
+fn spawn_walk_drive(catalog: searchwin::SharedCatalog, letter: char, retry_mount: bool) {
+    let letter = letter.to_ascii_uppercase();
+    if !letter.is_ascii_uppercase() {
+        return;
+    }
+    let cancel = {
+        let mut scans = ACTIVE_WALK_SCANS.lock();
+        if scans.contains_key(&letter) {
+            return;
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        scans.insert(letter, flag.clone());
+        flag
+    };
+    std::thread::spawn(move || {
+        // 刚插入瞬间卷文件系统可能尚未就绪，最多短等待重试 2 次
+        let mut ready = false;
+        let attempts = if retry_mount { 3 } else { 1 };
+        for i in 0..attempts {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if ss_core::removable_walk_drives().contains(&letter) {
+                ready = true;
+                break;
+            }
+            if i + 1 < attempts {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        if ready && !cancel.load(Ordering::Relaxed) {
+            if let Ok(idx) = ss_core::build_walk_index_for_drive(letter, Some(&cancel)) {
+                if drive_present(letter) && !cancel.load(Ordering::Relaxed) {
+                    if let Some(c) = catalog.write().as_mut() {
+                        c.insert_loaded_drive(idx, None);
+                    }
+                    post_to_search(searchwin::WM_APP_INDEX_READY);
+                    settings_win::post_refresh();
+                }
+            }
+        }
+        // 仅移除本次扫描自身的令牌，避免快速拔插时误删新一轮扫描的取消令牌
+        let mut scans = ACTIVE_WALK_SCANS.lock();
+        if scans.get(&letter).is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+            scans.remove(&letter);
+        }
+    });
+}
+
+/// U 盘拔出或消失时立即取消扫描并从 `Catalog` 移除临时索引释放内存（不误动固定 NTFS 盘）。
+fn eject_ephemeral_drive(letter: char) {
+    let letter = letter.to_ascii_uppercase();
+    if let Some(cancel) = ACTIVE_WALK_SCANS.lock().remove(&letter) {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    let Some(cat) = CATALOG.get() else {
+        return;
+    };
+    let removed = cat.write().as_mut().is_some_and(|c| {
+        if c.is_drive_ephemeral(letter) {
+            c.remove_drive(letter)
+        } else {
+            false
+        }
+    });
+    if removed {
+        post_to_search(searchwin::WM_APP_INDEX_READY);
+        settings_win::post_refresh();
+    }
+}
+
+/// 处理 `WM_DEVICECHANGE` 热插拔事件：插入自动轻量懒索引，拔出立即释放内存。
+unsafe fn on_device_change(wparam: WPARAM, lparam: LPARAM) {
+    let event = wparam.0 as u32;
+    let cur_mask = GetLogicalDrives();
+    let prev_mask = LAST_DRIVE_MASK.swap(cur_mask, Ordering::AcqRel);
+    let mut arrived = letters_from_mask(cur_mask & !prev_mask);
+    let mut removed = letters_from_mask(prev_mask & !cur_mask);
+
+    if (event == DBT_DEVICEARRIVAL || event == DBT_DEVICEREMOVECOMPLETE) && lparam.0 != 0 {
+        let hdr = &*(lparam.0 as *const DEV_BROADCAST_HDR);
+        if hdr.dbch_devicetype == DBT_DEVTYP_VOLUME {
+            let vol = &*(lparam.0 as *const DEV_BROADCAST_VOLUME);
+            let mask_letters = letters_from_mask(vol.dbcv_unitmask);
+            if event == DBT_DEVICEARRIVAL {
+                for l in mask_letters {
+                    if !arrived.contains(&l) {
+                        arrived.push(l);
+                    }
+                }
+            } else {
+                for l in mask_letters {
+                    if !removed.contains(&l) {
+                        removed.push(l);
+                    }
+                }
+            }
+        }
+    }
+
+    for l in removed {
+        eject_ephemeral_drive(l);
+    }
+    if let Some(cat) = CATALOG.get() {
+        for l in arrived {
+            spawn_walk_drive(cat.clone(), l, true);
+        }
+    }
+}
+
 /// 在后台重建这些盘的索引，旧索引继续服务搜索。已有重建在进行时返回 false。
-/// 重建失败时会记录到该盘的 `DriveStatus`，成功后立即持久化磁盘缓存。
+/// 重建失败时会记录到该盘的 `DriveStatus`，成功后立即持久化磁盘缓存（临时移动盘仅刷新内存）。
 pub(crate) fn rebuild_drives(letters: Vec<char>) -> bool {
     if REBUILDING.swap(true, Ordering::AcqRel) {
         return false;
     }
     std::thread::spawn(move || {
         for letter in letters {
+            let is_ephemeral = CATALOG
+                .get()
+                .and_then(|cat| cat.read().as_ref().map(|c| c.is_drive_ephemeral(letter)))
+                .unwrap_or(false);
+            if is_ephemeral {
+                if !drive_present(letter) {
+                    if let Some(cat) = CATALOG.get() {
+                        if let Some(c) = cat.write().as_mut() {
+                            c.remove_drive(letter);
+                        }
+                    }
+                } else if let Ok(idx) = ss_core::build_walk_index_for_drive(letter, None) {
+                    if let Some(cat) = CATALOG.get() {
+                        if let Some(c) = cat.write().as_mut() {
+                            c.replace_index(idx);
+                        }
+                    }
+                }
+                continue;
+            }
             match ss_core::build_index_for_drive(letter) {
                 Ok(idx) => {
                     if let (Some(cat), Some(dir)) = (CATALOG.get(), CACHE_DIR.get()) {
@@ -402,6 +553,10 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        WM_DEVICECHANGE => {
+            on_device_change(wparam, lparam);
+            LRESULT(1)
+        }
         WM_QUERYENDSESSION => {
             // 关机/注销不会走消息循环的正常退出路径，这里抢救性保存索引缓存
             save_catalog_cache();
@@ -426,6 +581,18 @@ unsafe extern "system" fn wndproc(
 
 /// 初始化 Win32 托盘应用并运行消息循环。
 pub fn run() -> windows::core::Result<()> {
+    // 降权右键菜单子进程模式：在获取单实例互斥锁前直接处理并退出。
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--context-menu") && args.len() >= 7 {
+        if let (Ok(x), Ok(y)) = (args[2].parse::<i32>(), args[3].parse::<i32>()) {
+            unsafe {
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            ss_shell::run_context_menu_worker(x, y, &args[4], &args[5], &args[6]);
+            return Ok(());
+        }
+    }
+
     unsafe {
         // 防多开：同一会话只允许一个实例。已有实例则唤起其搜索框后退出。
         // 句柄绑定到 main 作用域，存活整个进程期间 → Mutex 持续存在作为锁。
@@ -443,6 +610,8 @@ pub fn run() -> windows::core::Result<()> {
             }
             return Ok(());
         }
+
+        ss_shell::enable_deelevated_menu_worker();
 
         // PerMonitorV2 DPI（清单里也声明了，这里兜底）
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -499,10 +668,27 @@ pub fn run() -> windows::core::Result<()> {
         SEARCH_HWND.store(search_hwnd.0 as isize, Ordering::Relaxed);
         icons::start(|| post_to_search(searchwin::WM_APP_ICONS_READY));
         meta::start(|| post_to_search(searchwin::WM_APP_META_READY));
+        LAST_DRIVE_MASK.store(GetLogicalDrives(), Ordering::Relaxed);
         let drives = settings.indexed_drives;
         start_index_loading(catalog.clone(), cache_dir.clone(), move || {
             ss_core::Catalog::new_pending(&drives)
         });
+        // 启动时若已有 exFAT / FAT32 / 可移动 U 盘在位，后台顺带轻量懒索引
+        {
+            let cat_walk = catalog.clone();
+            std::thread::spawn(move || {
+                // 等待 pending Catalog 槽位就绪后再热插移动盘
+                for _ in 0..40 {
+                    if cat_walk.read().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                for letter in ss_core::removable_walk_drives() {
+                    spawn_walk_drive(cat_walk.clone(), letter, false);
+                }
+            });
+        }
 
         // 后台定时增量（每 2 秒读 USN 日志，文件增删改几秒内反映）。
         // 读日志的磁盘 I/O 在锁外做，只在应用变更的瞬间短暂持写锁——
@@ -673,10 +859,17 @@ pub fn run() -> windows::core::Result<()> {
                 break; // 0 = WM_QUIT, -1 = 错误
             }
             if msg.message == WM_HOTKEY {
-                searchwin::toggle();
+                if msg.wParam.0 as i32 == HOTKEY_ID {
+                    searchwin::toggle();
+                } else {
+                    dlgpopup::on_hotkey(msg.wParam.0 as i32);
+                }
                 continue;
             }
-            if searchwin::pretranslate(&msg) || settings_win::pretranslate(&msg) {
+            if searchwin::pretranslate(&msg)
+                || settings_win::pretranslate(&msg)
+                || dlgpopup::pretranslate(&msg)
+            {
                 continue;
             }
             let _ = TranslateMessage(&msg);

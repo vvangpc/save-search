@@ -9,8 +9,9 @@ mod dialog;
 mod explorer;
 
 pub use actions::{
-    copy_path, copy_text, open_deelevated, reveal, show_context_menu, show_properties, ActionError,
-    MenuOutcome,
+    copy_path, copy_text, enable_deelevated_menu_worker, is_process_elevated, open_deelevated,
+    read_clipboard_raw_path, reveal, run_context_menu_worker, show_context_menu, show_properties,
+    ActionError, MenuOutcome,
 };
 pub use dialog::{is_file_dialog, navigate_dialog_checked, NavError};
 pub use explorer::{enumerate_open_folders_by_z_order, OpenFolder};

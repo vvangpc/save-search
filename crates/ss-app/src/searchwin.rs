@@ -139,7 +139,7 @@ const HINTS: [(&str, &str); 6] = [
     ("ext:pdf,docx", "按多扩展名筛选"),
     ("dir:", "仅搜索文件夹"),
     ("工作\\ 报告", "路径含“工作”且名含“报告”"),
-    ("re?ort*", "通配单个字符与任意前缀"),
+    ("jds 2026", "中文拼音首字母免切输入法"),
 ];
 
 #[derive(Default)]
@@ -1561,7 +1561,9 @@ fn set_in_menu(v: bool) {
 }
 
 fn context_menu_at(x: i32, y: i32) {
-    let Some((search, edit)) = UI.with(|c| c.borrow().as_ref().map(|u| (u.search_hwnd, u.edit))) else {
+    let Some((search, edit, list)) =
+        UI.with(|c| c.borrow().as_ref().map(|u| (u.search_hwnd, u.edit, u.list)))
+    else {
         return;
     };
     let Some((path, _)) = selected_item() else {
@@ -1570,12 +1572,28 @@ fn context_menu_at(x: i32, y: i32) {
     set_in_menu(true);
     let res = ss_shell::show_context_menu(search, &path, x, y);
     set_in_menu(false);
-    if let Err(e) = res {
-        report_action_error(&path, e);
+    if let Err(e) = &res {
+        report_action_error(&path, e.clone());
     }
     unsafe {
-        if IsWindowVisible(search).as_bool() {
-            let _ = SetFocus(Some(edit));
+        if !IsWindowVisible(search).as_bool() {
+            return;
+        }
+        match res {
+            Ok(ss_shell::MenuOutcome::InvokedWindow | ss_shell::MenuOutcome::DismissedToExternal) => {
+                // 右键命令已拉起外部应用/属性对话框，或焦点已切往其他窗口：顺势收起搜索窗不抢焦点
+                hide_window(search, list);
+            }
+            _ => {
+                // Esc 收起菜单或执行复制/剪切等后台静默命令：恢复搜索窗前台与输入框焦点
+                let _ = SetForegroundWindow(search);
+                if GetForegroundWindow() == search {
+                    let _ = SetFocus(Some(edit));
+                } else {
+                    // 防御性兜底：若系统拒绝恢复前台，绝不留无焦点僵尸窗在桌面
+                    hide_window(search, list);
+                }
+            }
         }
     }
 }

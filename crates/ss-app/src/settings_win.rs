@@ -516,10 +516,14 @@ fn build_drive_rows(volumes: &[VolumeInfo], selection: &DriveSelection) -> Vec<D
                 .as_ref()
                 .and_then(|all| all.iter().find(|s| s.letter == v.letter));
             let (status, status_color) = if !v.indexable {
-                (
-                    v.reason.clone().unwrap_or_else(|| "不支持索引".into()),
-                    StatusColor::Neutral,
-                )
+                if current.is_some() {
+                    ("临时索引 · 拔出即释放".into(), StatusColor::Ready)
+                } else {
+                    (
+                        v.reason.clone().unwrap_or_else(|| "不支持索引".into()),
+                        StatusColor::Neutral,
+                    )
+                }
             } else if let Some(s) = current {
                 drive_status(s)
             } else if statuses.is_none() {
@@ -555,34 +559,44 @@ fn build_drive_rows(volumes: &[VolumeInfo], selection: &DriveSelection) -> Vec<D
 }
 
 fn quick_drive_rows(selection: &DriveSelection) -> Vec<DriveRow> {
-    let Some((statuses, counts)) = crate::CATALOG.get().and_then(|cat| {
-        cat.read()
-            .as_ref()
-            .map(|c| (c.drive_statuses(), c.drive_node_counts()))
+    let Some(rows) = crate::CATALOG.get().and_then(|cat| {
+        cat.read().as_ref().map(|c| {
+            let counts = c.drive_node_counts();
+            c.drive_statuses()
+                .into_iter()
+                .map(|s| {
+                    let ephemeral = c.is_drive_ephemeral(s.letter);
+                    let files = counts
+                        .iter()
+                        .find(|(l, _)| *l == s.letter)
+                        .map_or("—".to_string(), |(_, n)| compact(*n));
+                    let (status, status_color) = if ephemeral {
+                        ("临时索引 · 拔出即释放".to_string(), StatusColor::Ready)
+                    } else {
+                        drive_status(&s)
+                    };
+                    DriveRow {
+                        letter: s.letter,
+                        title: format!("{}:", s.letter),
+                        file_system: if ephemeral {
+                            "移动盘".to_string()
+                        } else {
+                            "NTFS".to_string()
+                        },
+                        files,
+                        status,
+                        status_color,
+                        in_catalog: Some(true),
+                        indexable: !ephemeral,
+                        checked: !ephemeral && selection.checked(s.letter),
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
     }) else {
         return Vec::new();
     };
-    statuses
-        .iter()
-        .map(|s| {
-            let files = counts
-                .iter()
-                .find(|(l, _)| *l == s.letter)
-                .map_or("—".to_string(), |(_, n)| compact(*n));
-            let (status, status_color) = drive_status(s);
-            DriveRow {
-                letter: s.letter,
-                title: format!("{}:", s.letter),
-                file_system: "NTFS".to_string(),
-                files,
-                status,
-                status_color,
-                in_catalog: Some(true),
-                indexable: true,
-                checked: selection.checked(s.letter),
-            }
-        })
-        .collect()
+    rows
 }
 
 fn start_volume_scan(hwnd: HWND) {

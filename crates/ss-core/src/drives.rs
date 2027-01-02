@@ -32,8 +32,11 @@ pub struct VolumeInfo {
     /// 文件系统名。读不到时（网络盘、无介质）为空。
     pub file_system: String,
     pub kind: DriveKind,
+    /// 是否可纳入固定盘 MFT/USN 持久索引勾选列表。
     pub indexable: bool,
-    /// 不可索引的原因；可索引时为 `None`。
+    /// 是否支持插入自动轻量遍历临时索引（如 exFAT / FAT32 / 可移动 U 盘）。
+    pub auto_walk: bool,
+    /// 不可做 MFT 持久索引的原因；`indexable == true` 时为 `None`。
     pub reason: Option<String>,
 }
 
@@ -48,8 +51,29 @@ fn drive_kind(dtype: u32) -> DriveKind {
     }
 }
 
-/// 不可索引的原因。`file_system=None` 表示读不到卷信息。
+fn is_fat_like(fs: &str) -> bool {
+    fs.eq_ignore_ascii_case("exFAT")
+        || fs.eq_ignore_ascii_case("FAT32")
+        || fs.eq_ignore_ascii_case("FAT")
+}
+
+/// 是否属于“插入即自动轻量遍历、拔出即释放”的移动盘/非 NTFS 卷。
+fn is_auto_walk_volume(kind: DriveKind, file_system: Option<&str>) -> bool {
+    let Some(fs) = file_system.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match kind {
+        DriveKind::Removable => true,
+        DriveKind::Fixed => is_fat_like(fs),
+        _ => false,
+    }
+}
+
+/// 不可做 MFT 固定盘持久索引的原因。`file_system=None` 表示读不到卷信息。
 fn unindexable_reason(kind: DriveKind, file_system: Option<&str>) -> Option<String> {
+    if is_auto_walk_volume(kind, file_system) {
+        return Some("可移动/非 NTFS 盘（自动临时索引，拔出释放）".to_string());
+    }
     let kind_name = match kind {
         DriveKind::Fixed => None,
         DriveKind::Removable => Some("可移动磁盘"),
@@ -82,7 +106,9 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
             } else {
                 volume_label_and_fs(&root_w)
             };
-            let reason = unindexable_reason(kind, info.as_ref().map(|(_, fs)| fs.as_str()));
+            let fs_opt = info.as_ref().map(|(_, fs)| fs.as_str());
+            let auto_walk = is_auto_walk_volume(kind, fs_opt);
+            let reason = unindexable_reason(kind, fs_opt);
             let (label, file_system) = info.unwrap_or_default();
             VolumeInfo {
                 letter,
@@ -90,10 +116,35 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
                 file_system,
                 kind,
                 indexable: reason.is_none(),
+                auto_walk,
                 reason,
             }
         })
         .collect()
+}
+
+/// 返回所有当前已挂载、适合自动轻量遍历的移动 U 盘或 exFAT/FAT32 盘符（跳过传统软驱 A/B）。
+pub fn removable_walk_drives() -> Vec<char> {
+    let mut out = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 2..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root_w = wide(format!("{letter}:\\").as_str());
+        let kind = drive_kind(unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) });
+        if kind != DriveKind::Removable && kind != DriveKind::Fixed {
+            continue;
+        }
+        let Some((_, fs)) = volume_label_and_fs(&root_w) else {
+            continue;
+        };
+        if is_auto_walk_volume(kind, Some(fs.as_str())) {
+            out.push(letter);
+        }
+    }
+    out
 }
 
 fn utf16_until_nul(buf: &[u16]) -> String {
@@ -167,10 +218,15 @@ mod tests {
     fn reasons_explain_why_a_volume_cannot_be_indexed() {
         assert_eq!(unindexable_reason(DriveKind::Fixed, Some("NTFS")), None);
         assert_eq!(unindexable_reason(DriveKind::Fixed, Some("ntfs")), None);
-        assert!(unindexable_reason(DriveKind::Fixed, Some("exFAT")).unwrap().contains("exFAT"));
+        assert!(is_auto_walk_volume(DriveKind::Fixed, Some("exFAT")));
+        assert!(is_auto_walk_volume(DriveKind::Removable, Some("FAT32")));
+        assert!(is_auto_walk_volume(DriveKind::Removable, Some("NTFS")));
+        assert!(!is_auto_walk_volume(DriveKind::Removable, None));
+        assert!(unindexable_reason(DriveKind::Fixed, Some("exFAT")).unwrap().contains("自动临时索引"));
+        assert!(unindexable_reason(DriveKind::Fixed, Some("ReFS")).unwrap().contains("ReFS"));
         assert!(unindexable_reason(DriveKind::Fixed, None).unwrap().contains("卷信息"));
         assert!(unindexable_reason(DriveKind::Network, None).unwrap().contains("网络盘"));
-        assert!(unindexable_reason(DriveKind::Removable, Some("NTFS")).unwrap().contains("可移动"));
+        assert!(unindexable_reason(DriveKind::Removable, Some("NTFS")).unwrap().contains("自动临时索引"));
     }
 
     #[test]

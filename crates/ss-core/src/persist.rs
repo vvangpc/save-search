@@ -328,6 +328,7 @@ pub fn load_index(path: &Path) -> io::Result<Index> {
         next_usn,
         tombstones,
         dir_generation: 0,
+        ephemeral: false,
     })
 }
 

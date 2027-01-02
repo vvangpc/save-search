@@ -3,6 +3,8 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntrySource {
+    /// 剪贴板感应到的本机目录或文件父目录（自动置顶）。
+    Clipboard,
     Favorite,
     Recent,
     Open,
@@ -84,14 +86,120 @@ pub fn leaf_of(path: &str) -> &str {
     }
 }
 
-/// 按显示顺序记录三个来源的首行。正在读取的占位与已打开目录属于同一组。
-pub fn popup_group_heads(entries: &[PopupEntry]) -> [i32; 3] {
-    let mut heads = [-1; 3];
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// 从剪贴板原始文本提取合法的本机 Windows 路径（仅限 `X:\...` 或 `X:/...`，拒绝多行与 UNC 网络路径）。
+/// 返回规范化后的路径（正斜杠转反斜杠、去除非盘根末尾反斜杠），供后台线程核验存在性及取父目录。
+pub fn extract_clipboard_local_path(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() || s.len() > 1024 || s.contains('\n') || s.contains('\r') {
+        return None;
+    }
+    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
+        if s.len() < 2 {
+            return None;
+        }
+        s = s[1..s.len() - 1].trim();
+    }
+    let decoded;
+    if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"file:///") {
+        let rest = &s[8..];
+        if rest.contains('%') {
+            decoded = percent_decode_utf8(rest)?;
+            s = &decoded;
+        } else {
+            s = rest;
+        }
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    if bytes.len() > 2 && bytes[2] != b'\\' && bytes[2] != b'/' {
+        return None;
+    }
+    let mut normalized = String::with_capacity(s.len().max(3));
+    normalized.push(bytes[0].to_ascii_uppercase() as char);
+    normalized.push(':');
+    let rest = s[2..].replace('/', "\\");
+    let trimmed = rest.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        normalized.push('\\');
+    } else {
+        normalized.push_str(trimmed);
+    }
+    Some(normalized)
+}
+
+/// 若剪贴板目录有效且当前尚未位于第 1 行，则去重并置顶到第 1 行（`EntrySource::Clipboard`）。
+pub fn apply_clipboard_entry(entries: &[PopupEntry], clipboard_dir: Option<&str>) -> Vec<PopupEntry> {
+    let Some(clip) = clipboard_dir.filter(|s| !s.is_empty()) else {
+        return entries
+            .iter()
+            .filter(|e| e.source != EntrySource::Clipboard)
+            .cloned()
+            .collect();
+    };
+    let base: Vec<PopupEntry> = entries
+        .iter()
+        .filter(|e| e.source != EntrySource::Clipboard)
+        .cloned()
+        .collect();
+    // 若剪贴板路径本就在首行（非加载占位），无需重复置顶
+    if base
+        .first()
+        .is_some_and(|first| first.source != EntrySource::Loading && same_path(&first.path, clip))
+    {
+        return base;
+    }
+    let mut out = Vec::with_capacity(base.len() + 1);
+    out.push(PopupEntry {
+        source: EntrySource::Clipboard,
+        path: clip.to_string(),
+        dead: false,
+    });
+    for e in base {
+        if !same_path(&e.path, clip) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// 按显示顺序记录四个来源的首行：剪贴板、已打开（含正在读取占位）、收藏、最近打开。
+pub fn popup_group_heads(entries: &[PopupEntry]) -> [i32; 4] {
+    let mut heads = [-1; 4];
     for (i, e) in entries.iter().enumerate() {
         let group = match e.source {
-            EntrySource::Open | EntrySource::Loading => 0,
-            EntrySource::Favorite => 1,
-            EntrySource::Recent => 2,
+            EntrySource::Clipboard => 0,
+            EntrySource::Open | EntrySource::Loading => 1,
+            EntrySource::Favorite => 2,
+            EntrySource::Recent => 3,
         };
         if heads[group] == -1 {
             heads[group] = i as i32;
@@ -217,8 +325,56 @@ mod tests {
             &s(&[r"D:\海桐\交付\终稿"]), &s(&[r"E:\单独目录"]),
             &s(&[r"D:\滨河\交付\终稿"]), true,
         );
-        assert_eq!(popup_group_heads(&entries), [0, 2, 3]);
+        assert_eq!(popup_group_heads(&entries), [-1, 0, 2, 3]);
         assert_eq!(popup_parent_hints(&entries), [r"滨河\交付", "", r"海桐\交付", ""]);
-        assert_eq!(popup_group_heads(&entries[2..]), [-1, 0, 1]);
+        assert_eq!(popup_group_heads(&entries[2..]), [-1, -1, 0, 1]);
+    }
+
+    #[test]
+    fn clipboard_path_extraction_handles_quotes_urls_and_rejects_unc_or_multiline() {
+        assert_eq!(
+            extract_clipboard_local_path(r#"  "d:\专利\FE261007\"  "#).as_deref(),
+            Some(r"D:\专利\FE261007")
+        );
+        assert_eq!(
+            extract_clipboard_local_path("file:///D:/AI/save-search/README.md").as_deref(),
+            Some(r"D:\AI\save-search\README.md")
+        );
+        assert_eq!(
+            extract_clipboard_local_path("file:///D:/My%20Folder/%E4%BA%A4%E5%BA%95%E4%B9%A6.docx")
+                .as_deref(),
+            Some(r"D:\My Folder\交底书.docx")
+        );
+        // 超过 300 UTF-8 字节的深层中文路径依然合法提取
+        let deep_cn = format!(r"D:\{}\交底书.docx", "专利申请案卷目录".repeat(16));
+        assert!(deep_cn.len() > 300 && deep_cn.len() < 1024);
+        assert_eq!(
+            extract_clipboard_local_path(&deep_cn).as_deref(),
+            Some(deep_cn.as_str())
+        );
+        assert_eq!(extract_clipboard_local_path("c:/").as_deref(), Some(r"C:\"));
+        assert_eq!(extract_clipboard_local_path(r"\\192.168.1.9\share\doc"), None);
+        assert_eq!(extract_clipboard_local_path("D:\\a\nD:\\b"), None);
+        assert_eq!(extract_clipboard_local_path("普通剪贴板文字"), None);
+    }
+
+    #[test]
+    fn clipboard_entry_promotes_and_dedups_unless_already_first() {
+        let base = initial_entries(&s(&[r"D:\fav"]), &s(&[r"D:\rec"]), &s(&[r"D:\open"]), false);
+        // 已在首行：保持原样不重复置顶
+        let same_first = apply_clipboard_entry(&base, Some(r"d:\open\"));
+        assert_eq!(paths(&same_first), [r"D:\open", r"D:\fav", r"D:\rec"]);
+        assert_eq!(same_first[0].source, EntrySource::Open);
+
+        // 原在靠后位置（最近打开）：置顶到第 1 行并去重
+        let promoted = apply_clipboard_entry(&base, Some(r"D:\rec"));
+        assert_eq!(paths(&promoted), [r"D:\rec", r"D:\open", r"D:\fav"]);
+        assert_eq!(promoted[0].source, EntrySource::Clipboard);
+        assert_eq!(popup_group_heads(&promoted), [0, 1, 2, -1]);
+
+        // 全新目录：置顶到第 1 行
+        let fresh = apply_clipboard_entry(&base, Some(r"D:\clip"));
+        assert_eq!(paths(&fresh), [r"D:\clip", r"D:\open", r"D:\fav", r"D:\rec"]);
+        assert_eq!(popup_group_heads(&fresh), [0, 1, 2, 3]);
     }
 }

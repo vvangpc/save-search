@@ -126,12 +126,14 @@ fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// 一个查询词：已折叠小写的字节 + 是否含通配符（`*`/`?`）。
+/// 一个查询词：已折叠小写的字节 + 是否含通配符（`*`/`?`）+ 是否启用中文拼音首字母折叠。
 pub(crate) struct CompiledTerm {
     lower: Vec<u8>,
     has_wild: bool,
     /// 以 `*` 开头且不以 `*` 结尾：要求匹配到名字结尾（`*.txt` 不匹配 `a.txt.bak`）。
     anchor_end: bool,
+    /// 无通配、原始输入不含大写字母、去掉 `\\` 后长度 >= 2 且纯小写 ASCII 字母/数字（至少含 1 小写字母）。
+    allow_pinyin: bool,
 }
 
 /// 编译后的查询。
@@ -154,14 +156,40 @@ impl CompiledQuery {
     }
 }
 
+fn is_pinyin_eligible(raw: &[u8]) -> bool {
+    let mut stem_lowers = 0usize;
+    let mut in_ext = false;
+    for &b in raw {
+        if b == b'\\' {
+            continue;
+        }
+        if b == b'.' {
+            in_ext = true;
+            continue;
+        }
+        if b.is_ascii_lowercase() {
+            if !in_ext {
+                stem_lowers += 1;
+            }
+        } else if b.is_ascii_digit() || matches!(b, b'-' | b'_') {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    stem_lowers >= 2
+}
+
 fn compile_term(word: &str) -> CompiledTerm {
     let lower = word.as_bytes().to_ascii_lowercase();
     let has_wild = lower.iter().any(|&b| b == b'*' || b == b'?');
     let anchor_end = lower.first() == Some(&b'*') && lower.last() != Some(&b'*');
+    let allow_pinyin = !has_wild && is_pinyin_eligible(word.as_bytes());
     CompiledTerm {
         lower,
         has_wild,
         anchor_end,
+        allow_pinyin,
     }
 }
 
@@ -192,12 +220,76 @@ pub(crate) fn compile_query(query: &str) -> CompiledQuery {
     q
 }
 
-/// 单个词是否命中文件名：无通配=子串匹配（复用 `contains_ci`）；含通配=子串锚定 glob。
+/// `U+4E00..=U+9FA5` 汉字的 UTF-8 首字节全部落在 `0xE4..=0xE9`（6 个连续值）。
+/// 纯 ASCII 文件名在此 ~1 ns 内即可短路跳过，零 UTF-8 解码开销。
+#[inline]
+fn has_cjk_lead(hay: &[u8]) -> bool {
+    hay.iter().any(|&b| b.wrapping_sub(0xE4) < 6)
+}
+
+/// 从 `hay` 起始位置按拼音首字母折叠尝试匹配完整 `needle`，返回命中的字节结束偏移。
+#[inline]
+fn match_pinyin_at(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let mut hi = 0usize;
+    for &nb in needle {
+        if hi >= hay.len() {
+            return None;
+        }
+        let b = hay[hi];
+        if b < 0x80 {
+            if b.to_ascii_lowercase() != nb {
+                return None;
+            }
+            hi += 1;
+        } else if b.wrapping_sub(0xE4) < 6 && hi + 2 < hay.len() && nb.is_ascii_lowercase() {
+            let cp = ((u32::from(b & 0x0F)) << 12)
+                | ((u32::from(hay[hi + 1] & 0x3F)) << 6)
+                | u32::from(hay[hi + 2] & 0x3F);
+            if !crate::pinyin::char_matches_initial(cp, nb) {
+                return None;
+            }
+            hi += 3;
+        } else {
+            return None;
+        }
+    }
+    Some(hi)
+}
+
+/// 在 `hay` 中按拼音首字母折叠查找 `needle` 首次出现的位置，返回在 `hay` 中的 UTF-8 字节区间。
+fn find_pinyin_ci(hay: &[u8], needle: &[u8]) -> Option<(usize, usize)> {
+    if needle.is_empty() || !has_cjk_lead(hay) {
+        return None;
+    }
+    let mut start = 0usize;
+    while start < hay.len() {
+        if let Some(len) = match_pinyin_at(&hay[start..], needle) {
+            return Some((start, start + len));
+        }
+        start = (start + utf8_char_len(hay[start])).min(hay.len());
+    }
+    None
+}
+
+#[inline]
+fn pinyin_full_match(hay: &[u8], needle: &[u8]) -> bool {
+    has_cjk_lead(hay) && match_pinyin_at(hay, needle) == Some(hay.len())
+}
+
+#[inline]
+fn pinyin_starts_with(hay: &[u8], needle: &[u8]) -> bool {
+    has_cjk_lead(hay) && match_pinyin_at(hay, needle).is_some()
+}
+
+/// 单个词是否命中文件名：无通配先做 SIMD 字面子串匹配，未命中且允许拼音时再走零分配拼音首字母折叠。
+#[inline]
 fn term_matches(hay: &[u8], t: &CompiledTerm) -> bool {
     if t.has_wild {
         wildcard_contains_ci(hay, &t.lower, t.anchor_end)
+    } else if contains_ci(hay, &t.lower) {
+        true
     } else {
-        contains_ci(hay, &t.lower)
+        t.allow_pinyin && find_pinyin_ci(hay, &t.lower).is_some()
     }
 }
 
@@ -337,6 +429,10 @@ fn match_ranges(name: &[u8], terms: &[CompiledTerm]) -> Vec<(u16, u16)> {
             wildcard_ranges(name, t, &mut ranges);
         } else if let Some(s) = find_ci(name, &t.lower) {
             ranges.push((s as u16, (s + t.lower.len()) as u16));
+        } else if t.allow_pinyin {
+            if let Some((s, e)) = find_pinyin_ci(name, &t.lower) {
+                ranges.push((s as u16, e as u16));
+            }
         }
     }
     ranges.sort_unstable();
@@ -350,16 +446,11 @@ fn match_ranges(name: &[u8], terms: &[CompiledTerm]) -> Vec<(u16, u16)> {
     merged
 }
 
-/// 搜索结果排序键。派生 `Ord` 按字段先后、各字段升序比较，`bool` 的 `false < true`，
-/// 故命中项一律用否定语义（`not_*`，命中 = `false` 排在前）。
-/// 顺序：完全匹配 > 主名完全匹配（`report` 命中 `report.pdf`）> 前缀匹配 > 目录 >
-/// 浅路径 > 名称字母序。
+/// 搜索结果排序键。`cheap` 按高位到低位编码：完全匹配 > 主名完全匹配 > 前缀匹配 >
+/// 字面优先于拼音折叠 > 目录，之后按浅路径 > 名称字母序排列。
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ScoreKey {
-    not_exact: bool,
-    not_stem_exact: bool,
-    not_prefix: bool,
-    not_dir: bool,
+    cheap: u8,
     depth: u16,
     name_lower: Vec<u8>,
 }
@@ -376,12 +467,20 @@ fn stem_of(name: &[u8], is_dir: bool) -> &[u8] {
     }
 }
 
-/// 打包 4 个低开销排序布尔位：高位到低位依次为 not_exact / not_stem_exact / not_prefix / not_dir。
+/// 打包 5 个低开销排序布尔位：高位到低位依次为
+/// not_exact / not_stem_exact / not_prefix / not_literal / not_dir。
 #[inline]
-fn pack_cheap(not_exact: bool, not_stem_exact: bool, not_prefix: bool, not_dir: bool) -> u8 {
-    ((not_exact as u8) << 3)
-        | ((not_stem_exact as u8) << 2)
-        | ((not_prefix as u8) << 1)
+fn pack_cheap(
+    not_exact: bool,
+    not_stem_exact: bool,
+    not_prefix: bool,
+    not_literal: bool,
+    not_dir: bool,
+) -> u8 {
+    ((not_exact as u8) << 4)
+        | ((not_stem_exact as u8) << 3)
+        | ((not_prefix as u8) << 2)
+        | ((not_literal as u8) << 1)
         | (not_dir as u8)
 }
 
@@ -436,10 +535,7 @@ impl ScoreKey {
     #[inline]
     fn from_hit(hit: &HeapHit<'_>) -> Self {
         ScoreKey {
-            not_exact: (hit.cheap & 0b1000) != 0,
-            not_stem_exact: (hit.cheap & 0b0100) != 0,
-            not_prefix: (hit.cheap & 0b0010) != 0,
-            not_dir: (hit.cheap & 0b0001) != 0,
+            cheap: hit.cheap,
             depth: hit.depth,
             name_lower: hit.index.name_bytes(hit.id).to_ascii_lowercase(),
         }
@@ -583,6 +679,7 @@ impl IndexBuilder {
             next_usn: 0,
             tombstones: 0,
             dir_generation: 0,
+            ephemeral: false,
         };
         // 释放 Vec 倍增留下的冗余容量（最坏接近 2 倍），索引常驻内存以实际大小为准
         idx.shrink_to_fit();
@@ -635,6 +732,8 @@ pub struct Index {
     pub(crate) tombstones: u32,
     /// 本盘目录结构变更代数（仅目录增删/改名/移动时递增，供排除目录缓存精准失效）。
     pub(crate) dir_generation: u64,
+    /// 是否为非 NTFS 移动盘轻量遍历构建的纯内存临时索引（不落盘、不做 USN 轮询，拔出即释放）。
+    pub(crate) ephemeral: bool,
 }
 
 impl Index {
@@ -693,6 +792,10 @@ impl Index {
     /// 本盘目录结构版本号：只有目录节点发生实质变动时才递增。
     pub fn dir_generation(&self) -> u64 {
         self.dir_generation
+    }
+    /// 是否为纯内存临时移动盘索引。
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral
     }
     pub fn set_usn_state(&mut self, volume_serial: u64, usn_journal_id: u64, next_usn: i64) {
         self.volume_serial = volume_serial;
@@ -897,12 +1000,28 @@ impl Index {
             }
 
             let first = terms.first();
-            let not_exact = !(single_plain && nb.eq_ignore_ascii_case(&terms[0].lower));
-            let not_stem_exact =
-                !(single_plain && stem_of(nb, is_dir).eq_ignore_ascii_case(&terms[0].lower));
-            let not_prefix = first.is_none_or(|t| t.has_wild || !starts_with_ci(nb, &t.lower));
+            let first_literal = first.is_none_or(|t| t.has_wild || contains_ci(nb, &t.lower));
+            let not_exact = !(single_plain
+                && (nb.eq_ignore_ascii_case(&terms[0].lower)
+                    || (terms[0].allow_pinyin
+                        && !first_literal
+                        && pinyin_full_match(nb, &terms[0].lower))));
+            let not_stem_exact = !(single_plain && {
+                let stem = stem_of(nb, is_dir);
+                stem.eq_ignore_ascii_case(&terms[0].lower)
+                    || (terms[0].allow_pinyin
+                        && !first_literal
+                        && pinyin_full_match(stem, &terms[0].lower))
+            });
+            let not_prefix = first.is_none_or(|t| {
+                t.has_wild
+                    || !(starts_with_ci(nb, &t.lower)
+                        || (t.allow_pinyin
+                            && !first_literal
+                            && pinyin_starts_with(nb, &t.lower)))
+            });
             let not_dir = !is_dir;
-            let cheap = pack_cheap(not_exact, not_stem_exact, not_prefix, not_dir);
+            let cheap = pack_cheap(not_exact, not_stem_exact, not_prefix, !first_literal, not_dir);
 
             let mut known_depth = None;
             if heap.len() == limit {
@@ -1832,5 +1951,107 @@ mod tests {
             eprintln!("单字符查询 {q:?}：中位 {median:.2?}，最慢 {:.2?}", times[times.len() - 1]);
             assert!(median.as_millis() <= 150, "查询 {q:?} 中位 {median:?} 超过 150 ms");
         }
+        // 顺带验证中文拼音首字母在 200 万节点上的全量扫描耗时（words 中含“报告”“项目”）
+        for q in ["bg", "xm", "report"] {
+            let mut times: Vec<_> = (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    assert_eq!(idx.search(q, Category::All, 200).len(), 200);
+                    t.elapsed()
+                })
+                .collect();
+            times.sort_unstable();
+            let median = times[times.len() / 2];
+            eprintln!("拼音/词查询 {q:?}：中位 {median:.2?}，最慢 {:.2?}", times[times.len() - 1]);
+            assert!(median.as_millis() <= 150, "查询 {q:?} 中位 {median:?} 超过 150 ms");
+        }
+    }
+
+    #[test]
+    fn pinyin_initial_matches_chinese_polyphones_paths_and_highlights() {
+        let mut b = IndexBuilder::new(b'D');
+        b.push(100, 5, FILE_ATTRIBUTE_DIRECTORY, "专利案件");
+        b.push(101, 100, 0, "交底书.docx");
+        b.push(102, 100, 0, "旧版技术交底书草稿.docx");
+        b.push(103, 100, 0, "FE261007-交底书.docx");
+        b.push(104, 100, 0, "行之专利模板.docx");
+        b.push(105, 100, 0, "重庆客户.pdf");
+        b.push(106, 100, 0, "重要通知.pdf");
+        b.push(107, 100, 0, "壳体组件.step");
+        b.push(108, 100, 0, "jds.txt");
+        let idx = b.finish();
+
+        // jds 排序：字面主名完全匹配 jds.txt > 拼音主名完全匹配 交底书.docx > 中间子串匹配
+        let r = idx.search("jds", Category::All, 10);
+        let names: Vec<&str> = r.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names[0], "jds.txt");
+        assert_eq!(names[1], "交底书.docx");
+        assert!(names.contains(&"旧版技术交底书草稿.docx"));
+        assert!(names.contains(&"FE261007-交底书.docx"));
+
+        // 高亮区间严格落在 UTF-8 字符边界并精准框住对应汉字
+        let jds_hit = r.iter().find(|x| x.name == "交底书.docx").unwrap();
+        assert_eq!(jds_hit.match_ranges.len(), 1);
+        let (s, e) = jds_hit.match_ranges[0];
+        assert_eq!(&jds_hit.name[s as usize..e as usize], "交底书");
+
+        // 混合词：jds fe26 同时命中并高亮两段
+        let mixed = idx.search("jds fe26", Category::All, 10);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].name, "FE261007-交底书.docx");
+        let segs: Vec<&str> = mixed[0]
+            .match_ranges
+            .iter()
+            .map(|&(s, e)| &mixed[0].name[s as usize..e as usize])
+            .collect();
+        assert_eq!(segs, vec!["FE26", "交底书"]);
+
+        // 多音字：行之专利（x/h）、重庆（c）/重要（z）、壳体（k/q）
+        assert_eq!(idx.search("xzzl", Category::All, 10)[0].name, "行之专利模板.docx");
+        assert_eq!(idx.search("hzzl", Category::All, 10)[0].name, "行之专利模板.docx");
+        assert_eq!(idx.search("cq", Category::All, 10)[0].name, "重庆客户.pdf");
+        assert_eq!(idx.search("zy", Category::All, 10)[0].name, "重要通知.pdf");
+        assert_eq!(idx.search("kt", Category::All, 10)[0].name, "壳体组件.step");
+        assert_eq!(idx.search("qt", Category::All, 10)[0].name, "壳体组件.step");
+
+        // 路径片段拼音：zlaj\ jds 与 aj\ jds 均匹配 D:\专利案件\交底书.docx
+        let path_hits = idx.search("zlaj\\ jds", Category::All, 10);
+        assert!(path_hits.iter().any(|x| x.name == "交底书.docx"));
+        let path_hits2 = idx.search("aj\\ jds", Category::All, 10);
+        assert!(path_hits2.iter().any(|x| x.name == "交底书.docx"));
+
+        // 显式大写与单字母不触发拼音折叠
+        let upper = idx.search("JDS", Category::All, 10);
+        assert_eq!(upper.len(), 1);
+        assert_eq!(upper[0].name, "jds.txt");
+        let single = idx.search("j", Category::All, 10);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].name, "jds.txt");
+
+        // 支持带扩展名与连字符/下划线的拼音首字母查询（如 jds.docx、xm-bg），同时阻止 a.pdf / 1.pdf / d:\ 误匹配
+        let mut b2 = IndexBuilder::new(b'D');
+        b2.push(10, 5, 0, "交底书.docx");
+        b2.push(11, 5, 0, "项目-报告.pdf");
+        b2.push(12, 5, 0, "案.pdf");
+        b2.push(13, 5, 0, "1.批答复");
+        b2.push(14, 5, FILE_ATTRIBUTE_DIRECTORY, "大");
+        b2.push(15, 14, 0, "测试.txt");
+        let idx2 = b2.finish();
+
+        let ext_hit = idx2.search("jds.docx", Category::All, 10);
+        assert_eq!(ext_hit.len(), 1);
+        assert_eq!(ext_hit[0].name, "交底书.docx");
+        assert_eq!(ext_hit[0].match_ranges, vec![(0, "交底书.docx".len() as u16)]);
+
+        let sep_hit = idx2.search("xm-bg", Category::All, 10);
+        assert_eq!(sep_hit.len(), 1);
+        assert_eq!(sep_hit[0].name, "项目-报告.pdf");
+
+        assert!(idx2.search("a.pdf", Category::All, 10).is_empty());
+        assert!(idx2.search("1.pdf", Category::All, 10).is_empty());
+        assert!(idx2.search("d\\", Category::All, 10).is_empty());
+        assert!(!is_pinyin_eligible(b"d\\"));
+        assert!(!is_pinyin_eligible(b"d:\\"));
+        assert!(!is_pinyin_eligible(b".gitignore"));
     }
 }

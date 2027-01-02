@@ -4,3 +4,6 @@ Cargo.lock.orig
 *.pdb
 # 安装包产物
 /dist
+# 本地归档的早期规划与界面原型草稿
+/docs/archive/v0.4-optimization/plan.md
+/docs/archive/v0.4-optimization/ui-preview.html

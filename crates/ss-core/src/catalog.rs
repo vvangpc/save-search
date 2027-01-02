@@ -266,12 +266,15 @@ impl Catalog {
         persist::prepare_index(idx, &cache_path(cache_dir, idx.drive_letter()))
     }
 
-    /// 保存单个盘的索引到磁盘缓存（供手动重建或自动恢复后立即持久化）。
+    /// 保存单个盘的索引到磁盘缓存（供手动重建或自动恢复后立即持久化）。临时移动盘跳过落盘。
     pub fn save_drive(&self, cache_dir: &Path, letter: char) -> std::io::Result<()> {
         let letter = letter.to_ascii_uppercase();
         let Some(idx) = self.indexes.iter().find(|i| i.drive_letter() == letter) else {
             return Ok(());
         };
+        if idx.is_ephemeral() {
+            return Ok(());
+        }
         std::fs::create_dir_all(cache_dir)?;
         persist::save_index(idx, &cache_path(cache_dir, letter))
     }
@@ -412,14 +415,24 @@ impl Catalog {
         Some((idx, warning))
     }
 
-    /// 各盘当前 USN 读取位置：(盘符, 日志ID, 起始USN)。
+    /// 各盘当前 USN 读取位置：(盘符, 日志ID, 起始USN)。跳过纯内存临时移动盘。
     /// 供调用方在锁外做 `read_changes` 磁盘 I/O，再用 [`apply_drive_changes`] 短暂持锁应用，
     /// 避免共享锁在 I/O 期间被长占（卡 UI 搜索）。
     pub fn usn_positions(&self) -> Vec<(char, u64, i64)> {
         self.indexes
             .iter()
+            .filter(|i| !i.is_ephemeral())
             .map(|i| (i.drive_letter(), i.usn_journal_id(), i.next_usn()))
             .collect()
+    }
+
+    /// 某盘当前在目录中是否为纯内存临时移动盘索引。
+    pub fn is_drive_ephemeral(&self, letter: char) -> bool {
+        let letter = letter.to_ascii_uppercase();
+        self.indexes
+            .iter()
+            .find(|i| i.drive_letter() == letter)
+            .is_some_and(Index::is_ephemeral)
     }
 
     /// 应用某盘的一批增量变更并推进该盘 USN 位点。盘符不存在时忽略。
@@ -505,11 +518,11 @@ impl Catalog {
         total
     }
 
-    /// 墓碑超阈值、建议全量重建的盘符列表（供 USN 轮询线程在读锁下快速查询）。
+    /// 墓碑超阈值、建议全量重建的盘符列表（供 USN 轮询线程在读锁下快速查询）。跳过临时移动盘。
     pub fn drives_needing_rebuild(&self) -> Vec<char> {
         self.indexes
             .iter()
-            .filter(|i| i.needs_rebuild())
+            .filter(|i| !i.is_ephemeral() && i.needs_rebuild())
             .map(|i| i.drive_letter())
             .collect()
     }
@@ -559,10 +572,10 @@ impl Catalog {
         self.statuses.clone()
     }
 
-    /// 保存所有盘索引到缓存。
+    /// 保存所有固定 NTFS 盘索引到缓存（纯内存临时移动盘不落盘）。
     pub fn save_all(&self, cache_dir: &Path) {
         let _ = std::fs::create_dir_all(cache_dir);
-        for idx in &self.indexes {
+        for idx in self.indexes.iter().filter(|i| !i.is_ephemeral()) {
             if let Err(_e) = persist::save_index(idx, &cache_path(cache_dir, idx.drive_letter())) {
                 #[cfg(debug_assertions)]
                 eprintln!("SaveSearch 保存索引({})失败: {}", idx.drive_letter(), _e);
